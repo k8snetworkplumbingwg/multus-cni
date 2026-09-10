@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"golang.org/x/net/context"
@@ -40,7 +41,23 @@ const (
 	defaultPodResourcesMaxSize = 1024 * 1024 * 16 // 16 Mb
 	defaultPodResourcesPath    = "/var/lib/kubelet/pod-resources"
 	unixProtocol               = "unix"
+	resourceCacheTTL           = 5 * time.Second
 )
+
+// resourceCache holds the last client.List() result so repeated
+// GetResourceClient calls within resourceCacheTTL skip the kubelet round trip.
+// socket keys the entry so a cache built for one kubelet socket is never
+// served to a caller asking about a different socket.
+var resourceCache struct {
+	sync.Mutex
+	socket    string
+	resources []*podresourcesapi.PodResources
+	expiry    time.Time
+}
+
+// fetchMu serializes kubelet List calls so concurrent cache misses share one
+// fetch instead of each dialing kubelet independently.
+var fetchMu sync.Mutex
 
 // LocalEndpoint returns the full path to a unix socket at the given endpoint
 // which is in k8s.io/kubernetes/pkg/kubelet/util
@@ -51,8 +68,11 @@ func localEndpoint(path string) *url.URL {
 	}
 }
 
-// GetResourceClient returns an instance of ResourceClient interface initialized with Pod resource information
-func GetResourceClient(kubeletSocket string) (types.ResourceClient, error) {
+// GetResourceClient returns an instance of ResourceClient interface initialized with Pod resource information.
+// pod, when non-nil, is used to detect a cached snapshot taken before the
+// pod's devices were allocated, so callers don't miss a pod's resources
+// within the cache TTL; pass nil to skip that check.
+func GetResourceClient(kubeletSocket string, pod *v1.Pod) (types.ResourceClient, error) {
 	kubeletSocketURL := localEndpoint(filepath.Join(defaultPodResourcesPath, defaultKubeletSocket))
 
 	if kubeletSocket != "" {
@@ -65,7 +85,7 @@ func GetResourceClient(kubeletSocket string) (types.ResourceClient, error) {
 	// Or else fallback with checkpoint file
 	if hasKubeletAPIEndpoint(kubeletSocketURL) {
 		logging.Debugf("GetResourceClient: using Kubelet resource API endpoint")
-		return getKubeletClient(kubeletSocketURL)
+		return getKubeletClient(kubeletSocketURL, pod)
 	}
 
 	logging.Debugf("GetResourceClient: using Kubelet device plugin checkpoint")
@@ -89,7 +109,19 @@ func getKubeletResourceClient(kubeletSocketURL *url.URL, timeout time.Duration) 
 	return podresourcesapi.NewPodResourcesListerClient(conn), conn, nil
 }
 
-func getKubeletClient(kubeletSocketURL *url.URL) (types.ResourceClient, error) {
+func getKubeletClient(kubeletSocketURL *url.URL, pod *v1.Pod) (types.ResourceClient, error) {
+	if resources, ok := cachedResources(kubeletSocketURL, pod); ok {
+		return &kubeletClient{resources: resources}, nil
+	}
+
+	// Serialize the fetch so concurrent cache misses share one kubelet List
+	// call instead of each dialing kubelet independently.
+	fetchMu.Lock()
+	defer fetchMu.Unlock()
+	if resources, ok := cachedResources(kubeletSocketURL, pod); ok {
+		return &kubeletClient{resources: resources}, nil
+	}
+
 	newClient := &kubeletClient{}
 
 	client, conn, err := getKubeletResourceClient(kubeletSocketURL, 10*time.Second)
@@ -102,7 +134,40 @@ func getKubeletClient(kubeletSocketURL *url.URL) (types.ResourceClient, error) {
 		return nil, logging.Errorf("getKubeletClient: error getting pod resources from client: %v\n", err)
 	}
 
+	resourceCache.Lock()
+	resourceCache.socket = kubeletSocketURL.Path
+	resourceCache.resources = newClient.resources
+	resourceCache.expiry = time.Now().Add(resourceCacheTTL)
+	resourceCache.Unlock()
+
 	return newClient, nil
+}
+
+// cachedResources returns the cached snapshot for kubeletSocketURL if it is
+// still valid for that socket and, when pod is non-nil, already contains an
+// entry for pod. A pod that has no device allocation always misses here,
+// which is intentional: it forces a fresh List until the pod gets one.
+func cachedResources(kubeletSocketURL *url.URL, pod *v1.Pod) ([]*podresourcesapi.PodResources, bool) {
+	resourceCache.Lock()
+	defer resourceCache.Unlock()
+
+	if resourceCache.socket != kubeletSocketURL.Path || !time.Now().Before(resourceCache.expiry) {
+		return nil, false
+	}
+	if pod != nil && pod.Name != "" && pod.Namespace != "" && !hasPodResources(resourceCache.resources, pod) {
+		return nil, false
+	}
+	logging.Debugf("getKubeletClient: using cached pod resources")
+	return resourceCache.resources, true
+}
+
+func hasPodResources(resources []*podresourcesapi.PodResources, pod *v1.Pod) bool {
+	for _, pr := range resources {
+		if pr.Name == pod.Name && pr.Namespace == pod.Namespace {
+			return true
+		}
+	}
+	return false
 }
 
 type kubeletClient struct {
