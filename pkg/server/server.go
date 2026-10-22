@@ -783,9 +783,11 @@ func (s *Server) cmdDelegateDel(cmdArgs *skel.CmdArgs, k8sArgs *types.K8sArgs, m
 	if namespace == "" || podName == "" {
 		return fmt.Errorf("required CNI variable missing. pod name: %s; pod namespace: %s", podName, namespace)
 	}
-	pod, err := multus.GetPod(s.kubeclient, k8sArgs, false)
+	pod, err := multus.GetPod(s.kubeclient, k8sArgs, true)
 	if err != nil {
-		return err
+		// GetPod may fail, but DEL must still run so the delegate is cleaned up;
+		// DelegateDel only uses the Pod for logging and tolerates nil.
+		logging.Errorf("delegateDel: GetPod failed: %v, but continue to delete", err)
 	}
 
 	delegateCNIConf, err := types.LoadDelegateNetConf(cmdArgs.StdinData, nil, "", "")
