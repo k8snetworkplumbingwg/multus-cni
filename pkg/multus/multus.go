@@ -813,6 +813,25 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 		n.Delegates[0].MasterPlugin = true
 	}
 
+	if kubeClient != nil && kubeClient.PodInformer != nil {
+		// DRA NodePrepareResources may patch network selections before ADD reaches the informer.
+		logging.Debugf("Refreshing Pod [%s/%s] from API for ADD network selections", k8sArgs.K8S_POD_NAMESPACE, k8sArgs.K8S_POD_NAME)
+		ctx, cancel := context.WithTimeout(context.TODO(), shortPollTimeout)
+		pod, err = kubeClient.GetPodAPILiveQuery(ctx, string(k8sArgs.K8S_POD_NAMESPACE), string(k8sArgs.K8S_POD_NAME))
+		cancel()
+		if err != nil {
+			if errors.IsNotFound(err) {
+				logging.Verbosef("CmdAdd: Warning: pod [%s/%s] not found while refreshing network selections, exiting with empty CNI result", k8sArgs.K8S_POD_NAMESPACE, k8sArgs.K8S_POD_NAME)
+				return emptyCNIResult(args, n.CNIVersion), nil
+			}
+			return nil, cmdErr(k8sArgs, "error refreshing pod network selections: %v", err)
+		}
+
+		if podUID := string(k8sArgs.K8S_POD_UID); podUID != "" && string(pod.UID) != podUID && !k8s.IsStaticPod(pod) {
+			return nil, cmdErr(k8sArgs, "expected pod UID %q but got %q from Kube API", podUID, pod.UID)
+		}
+	}
+
 	_, kc, err := k8s.TryLoadPodDelegates(pod, n, kubeClient, resourceMap)
 	if err != nil {
 		return nil, cmdErr(k8sArgs, "error loading k8s delegates k8s args: %v", err)

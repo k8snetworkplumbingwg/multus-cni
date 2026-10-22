@@ -157,6 +157,10 @@ While the daemon is unavailable, the retained configuration keeps Multus selecte
 
 When uninstalling Multus with cleanup disabled, remove the generated `00-multus.conf` from `cniConfigDir` explicitly once the replacement CNI is ready. For a rollback to the default cleanup behavior, set `cleanupConfigOnExit` to `true` in the daemon configuration and restart the daemon so the new manager uses that policy. Do not remove the retained configuration during a temporary daemon outage if you want to prevent pods from bypassing Multus.
 
+### Live Network Configuration on ADD
+
+ADD reads the latest Pod network selections before loading annotation-based delegates, so it observes network annotations patched by a DRA driver's NodePrepareResources call before ADD begins. In thick mode, this refresh reads the Pod directly from the API; NetworkAttachmentDefinitions and Pod UID recovery continue to use informer caches where applicable.
+
 
 ### Logging
 
