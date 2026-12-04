@@ -319,16 +319,19 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get a ResourceClient instance: %v", err)
 			}
-			resourceMap, err = ck.GetPodResourceMap(pod)
+			discoveredResources, err := ck.GetPodResourceMap(pod)
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get resourceMap from ResourceClient: %v", err)
 			}
 
 			dc := draclient.NewClient(client.Client.ResourceV1())
-			err = dc.GetPodResourceMap(context.TODO(), pod, resourceMap)
+			err = dc.GetPodResourceMap(context.TODO(), pod, discoveredResources)
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get resourceMap from DRA client: %v", err)
 			}
+
+			// A file fallback must not pass incomplete discovery to later networks.
+			resourceMap = discoveredResources
 
 			logging.Debugf("getKubernetesDelegate: resourceMap instance: %+v", resourceMap)
 		}
