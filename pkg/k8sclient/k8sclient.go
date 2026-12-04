@@ -300,7 +300,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 	customResource, err := client.GetNetAttachDef(net.Namespace, net.Name)
 	if err != nil {
 		errMsg := fmt.Sprintf("cannot find a network-attachment-definition (%s) in namespace (%s): %v", net.Name, net.Namespace, err)
-		if client != nil {
+		if pod != nil {
 			client.Eventf(pod, v1.EventTypeWarning, "NoNetworkFound", "%s", errMsg)
 		}
 		return nil, resourceMap, logging.Errorf("getKubernetesDelegate: %s", errMsg)
@@ -502,7 +502,7 @@ func isValidNamespaceReference(targetns string, allowednamespaces []string) bool
 	return false
 }
 
-// getNetDelegate loads delegate network for clusterNetwork/defaultNetworks
+// getNetDelegate loads a clusterNetwork/defaultNetworks delegate.
 func getNetDelegate(client *ClientInfo, pod *v1.Pod, netname, confdir, namespace string, resourceMap map[string]*types.ResourceInfo) (*types.DelegateNetConf, map[string]*types.ResourceInfo, error) {
 	logging.Debugf("getNetDelegate: %v, %v, %v, %s", client, netname, confdir, namespace)
 	var configBytes []byte
@@ -687,7 +687,20 @@ func GetDefaultNetworks(pod *v1.Pod, conf *types.NetConf, kubeClient *ClientInfo
 		return resourceMap, nil
 	}
 
-	delegate, resourceMap, err := getNetDelegate(kubeClient, pod, conf.ClusterNetwork, conf.ConfDir, conf.MultusNamespace, resourceMap)
+	clusterResourceMap := resourceMap
+	overridden := false
+	if pod != nil {
+		_, overridden = pod.Annotations[defaultNetAnnot]
+	}
+	if overridden {
+		// The pod override replaces this delegate. An empty map prevents it
+		// from discovering or consuming devices needed by the active networks.
+		clusterResourceMap = map[string]*types.ResourceInfo{}
+	}
+	delegate, clusterResourceMap, err := getNetDelegate(kubeClient, pod, conf.ClusterNetwork, conf.ConfDir, conf.MultusNamespace, clusterResourceMap)
+	if !overridden {
+		resourceMap = clusterResourceMap
+	}
 
 	if err != nil {
 		return resourceMap, logging.Errorf("GetDefaultNetworks: failed to get clusterNetwork %s in namespace %s", conf.ClusterNetwork, conf.MultusNamespace)

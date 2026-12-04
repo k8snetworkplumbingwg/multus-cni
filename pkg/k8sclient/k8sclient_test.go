@@ -38,6 +38,7 @@ import (
 	resourcev1api "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/record"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -666,11 +667,14 @@ var _ = Describe("k8sclient operations", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "secondary", "kube-system/primary")
 		netConf, err := types.LoadNetConf([]byte(genericConf))
 		Expect(err).NotTo(HaveOccurred())
+		netConf.Delegates = nil
+		netConf.ClusterNetwork = "cluster"
+		netConf.MultusNamespace = "kube-system"
 
 		clientInfo := NewFakeClientInfo()
 		_, err = clientInfo.AddPod(fakePod)
 		Expect(err).NotTo(HaveOccurred())
-		for _, network := range [][2]string{{"kube-system", "primary"}, {"test", "secondary"}} {
+		for _, network := range [][2]string{{"kube-system", "cluster"}, {"kube-system", "primary"}, {"test", "secondary"}} {
 			nad := testutils.NewFakeNetAttachDefAnnotation(network[0], network[1],
 				fmt.Sprintf(`{"name":%q,"type":"mynet","cniVersion":"0.2.0"}`, network[1]))
 			_, err = clientInfo.AddNetAttachDef(nad)
@@ -682,6 +686,8 @@ var _ = Describe("k8sclient operations", func() {
 			},
 		}
 
+		resourceMap, err = GetDefaultNetworks(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
 		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(count).To(Equal(1))
@@ -693,6 +699,39 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(netConf.Delegates[0].MasterPlugin).To(BeTrue())
 		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(2))
 	})
+
+	DescribeTable("falls back to a cluster config file when the NAD is missing", func(withPod bool) {
+		fakePod := testutils.NewFakePod(fakePodName, "", "kube-system/primary")
+		if !withPod {
+			fakePod = nil
+		}
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+		netConf.Delegates = nil
+		netConf.ClusterNetwork = "cluster"
+		netConf.ConfDir = tmpDir
+		Expect(os.WriteFile(filepath.Join(tmpDir, "10-cluster.conf"),
+			[]byte(`{"name":"cluster","type":"mynet","cniVersion":"0.2.0"}`), 0600)).To(Succeed())
+		clientInfo := NewFakeClientInfo()
+		recorder := record.NewFakeRecorder(1)
+		// IncludeObject makes the recorder dereference the pod, so the nil-pod
+		// case catches an unguarded Eventf call instead of only queuing a string.
+		recorder.IncludeObject = true
+		clientInfo.EventRecorder = recorder
+
+		_, err = GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netConf.Delegates).To(HaveLen(1))
+		Expect(netConf.Delegates[0].Conf.Name).To(Equal("cluster"))
+		if withPod {
+			Expect(recorder.Events).To(Receive(ContainSubstring("NoNetworkFound")))
+		} else {
+			Expect(recorder.Events).NotTo(Receive())
+		}
+	},
+		Entry("records a warning for a pod with a default-network override", true),
+		Entry("does not record an event without a pod, as in CHECK and GC", false),
+	)
 
 	It("leaves the device unset when a resource entry has an empty device list", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "secondary", "")
