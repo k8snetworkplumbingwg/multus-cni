@@ -392,7 +392,7 @@ func TryLoadPodDelegates(pod *v1.Pod, conf *types.NetConf, clientInfo *ClientInf
 		return 0, nil, nil
 	}
 
-	delegate, err := tryLoadK8sPodDefaultNetwork(clientInfo, pod, conf)
+	delegate, resourceMap, err := tryLoadK8sPodDefaultNetwork(clientInfo, pod, conf, resourceMap)
 	if err != nil {
 		return 0, nil, logging.Errorf("TryLoadPodDelegates: error in loading K8s cluster default network from pod annotation: %v", err)
 	}
@@ -713,33 +713,34 @@ func GetDefaultNetworks(pod *v1.Pod, conf *types.NetConf, kubeClient *ClientInfo
 	return resourceMap, nil
 }
 
-// tryLoadK8sPodDefaultNetwork get pod default network from annotations
-func tryLoadK8sPodDefaultNetwork(kubeClient *ClientInfo, pod *v1.Pod, conf *types.NetConf) (*types.DelegateNetConf, error) {
+// tryLoadK8sPodDefaultNetwork loads the pod default network from its annotation
+// and preserves device allocations so secondary networks cannot reuse the same devices.
+func tryLoadK8sPodDefaultNetwork(kubeClient *ClientInfo, pod *v1.Pod, conf *types.NetConf, resourceMap map[string]*types.ResourceInfo) (*types.DelegateNetConf, map[string]*types.ResourceInfo, error) {
 	var netAnnot string
-	logging.Debugf("tryLoadK8sPodDefaultNetwork: %v, %v, %v", kubeClient, pod, conf)
+	logging.Debugf("tryLoadK8sPodDefaultNetwork: %v, %v, %v, %v", kubeClient, pod, conf, resourceMap)
 
 	netAnnot, ok := pod.Annotations[defaultNetAnnot]
 	if !ok {
 		logging.Debugf("tryLoadK8sPodDefaultNetwork: Pod default network annotation is not defined")
-		return nil, nil
+		return nil, resourceMap, nil
 	}
 
 	// The CRD object of default network should only be defined in multusNamespace
 	networks, err := parsePodNetworkAnnotation(netAnnot, conf.MultusNamespace)
 	if err != nil {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed to parse CRD object: %v", err)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed to parse CRD object: %v", err)
 	}
 	if len(networks) > 1 {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: more than one default network is specified: %s", netAnnot)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: more than one default network is specified: %s", netAnnot)
 	}
 
-	delegate, _, err := getKubernetesDelegate(kubeClient, networks[0], conf.ConfDir, pod, nil)
+	delegate, resourceMap, err := getKubernetesDelegate(kubeClient, networks[0], conf.ConfDir, pod, resourceMap)
 	if err != nil {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed getting the delegate: %v", err)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed getting the delegate: %v", err)
 	}
 	delegate.MasterPlugin = true
 
-	return delegate, nil
+	return delegate, resourceMap, nil
 }
 
 // ConfigSourceAnnotationKey specifies kubernetes annotation, defined in k8s.io/kubernetes/pkg/kubelet/types
