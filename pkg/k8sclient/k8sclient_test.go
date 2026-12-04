@@ -662,6 +662,46 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet1"))
 	})
 
+	DescribeTable("preserves a device when a default-network NAD falls back to a file", func(nadConfig string) {
+		fakePod := testutils.NewFakePod(fakePodName, "", "")
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+		netConf.Delegates = nil
+		netConf.ClusterNetwork = "cluster"
+		netConf.MultusNamespace = "kube-system"
+		netConf.DefaultNetworks = []string{"automatic", "primary"}
+		netConf.ConfDir = tmpDir
+
+		clientInfo := NewFakeClientInfo()
+		_, err = clientInfo.AddPod(fakePod)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "cluster",
+			`{"name":"cluster","type":"mynet","cniVersion":"0.2.0"}`))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDefAnnotation("kube-system", "primary",
+			`{"name":"primary","type":"mynet","cniVersion":"0.2.0"}`))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDefAnnotation("kube-system", "automatic", nadConfig))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(tmpDir, "10-automatic.conf"),
+			[]byte(`{"name":"automatic","type":"bridge","cniVersion":"0.2.0"}`), 0600)).To(Succeed())
+		resourceMap := map[string]*types.ResourceInfo{
+			"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1"}},
+		}
+
+		resourceMap, err = GetDefaultNetworks(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netConf.Delegates).To(HaveLen(3))
+		Expect(netConf.Delegates[1].Conf.Type).To(Equal("bridge"))
+		Expect(netConf.Delegates[1].DeviceID).To(BeEmpty())
+		Expect(netConf.Delegates[2].Conf.Name).To(Equal("primary"))
+		Expect(netConf.Delegates[2].DeviceID).To(Equal("0000:01:00.1"))
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(1))
+	},
+		Entry("when the NAD config cannot be read", `{`),
+		Entry("when the delegate config cannot be loaded", `{"name":"automatic","cniVersion":"0.2.0"}`),
+	)
+
 	It("preserves the resource map initialized by a configured default network", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "secondary", "")
 		netConf, err := types.LoadNetConf([]byte(genericConf))
