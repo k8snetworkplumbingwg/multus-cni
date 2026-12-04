@@ -37,7 +37,9 @@ import (
 	v1 "k8s.io/api/core/v1"
 	resourcev1api "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -68,6 +70,7 @@ func (*fakeEmptyResourceClient) GetPodResourceMap(*v1.Pod) (map[string]*types.Re
 // simulating what the kubelet returns for device-plugin (non-DRA) allocations.
 type fakeResourceClient struct {
 	resourceMap map[string]*types.ResourceInfo
+	err         error
 }
 
 func (f *fakeResourceClient) GetPodResourceMap(*v1.Pod) (map[string]*types.ResourceInfo, error) {
@@ -76,7 +79,7 @@ func (f *fakeResourceClient) GetPodResourceMap(*v1.Pod) (map[string]*types.Resou
 		cp := &types.ResourceInfo{DeviceIDs: append([]string(nil), v.DeviceIDs...)}
 		result[k] = cp
 	}
-	return result, nil
+	return result, f.err
 }
 
 var _ = Describe("k8sclient operations", func() {
@@ -753,6 +756,110 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(resourceMap["intel.com/sriov"].Index).To(BeZero())
 	})
 
+	It("discards a partial resource map when kubelet discovery fails", func() {
+		originalGetResourceClient := getResourceClientFunc
+		DeferCleanup(func() { getResourceClientFunc = originalGetResourceClient })
+		getResourceClientFunc = func(string) (types.ResourceClient, error) {
+			return &fakeResourceClient{
+				resourceMap: map[string]*types.ResourceInfo{
+					"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1"}},
+				},
+				err: fmt.Errorf("kubelet discovery failed"),
+			}, nil
+		}
+		clientInfo := NewFakeClientInfo()
+		_, err := clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDefAnnotation("test", "primary",
+			`{"name":"primary","type":"mynet","cniVersion":"0.2.0"}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		delegate, resourceMap, err := getKubernetesDelegate(clientInfo,
+			&types.NetworkSelectionElement{Name: "primary", Namespace: "test"}, tmpDir,
+			testutils.NewFakePod(fakePodName, "", ""), nil)
+		Expect(err).To(MatchError(ContainSubstring("kubelet discovery failed")))
+		Expect(delegate).To(BeNil())
+		Expect(resourceMap).To(BeNil())
+	})
+
+	DescribeTable("retries discovery after a resource lookup fails and falls back to a file", func(failingNetwork string, expectedDelegates int) {
+		claimName, resourceName, deviceID := "sriov-claim", "example.com/sriov", "0000:01:00.1"
+		fakePod := testutils.NewFakePod(fakePodName, "", "")
+		fakePod.Status.ResourceClaimStatuses = []v1.PodResourceClaimStatus{
+			{Name: claimName, ResourceClaimName: &claimName},
+		}
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+		netConf.Delegates = nil
+		netConf.ClusterNetwork = "cluster"
+		netConf.MultusNamespace = "kube-system"
+		netConf.ConfDir = tmpDir
+		netConf.DefaultNetworks = []string{"primary"}
+		if failingNetwork == "automatic" {
+			netConf.DefaultNetworks = []string{"automatic", "primary"}
+		}
+
+		originalGetResourceClient := getResourceClientFunc
+		DeferCleanup(func() { getResourceClientFunc = originalGetResourceClient })
+		getResourceClientFunc = func(string) (types.ResourceClient, error) {
+			return &fakeEmptyResourceClient{}, nil
+		}
+		clientInfo := NewFakeClientInfo()
+		for _, name := range []string{"cluster", "automatic", "primary"} {
+			nad := testutils.NewFakeNetAttachDef("kube-system", name,
+				fmt.Sprintf(`{"name":%q,"type":"mynet","cniVersion":"0.2.0"}`, name))
+			if name == failingNetwork || name == "primary" {
+				nad.Annotations = map[string]string{resourceNameAnnot: resourceName}
+			}
+			_, err = clientInfo.AddNetAttachDef(nad)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		Expect(os.WriteFile(filepath.Join(tmpDir, "10-fallback.conf"), []byte(
+			fmt.Sprintf(`{"name":%q,"type":"bridge","cniVersion":"0.2.0"}`, failingNetwork)), 0600)).To(Succeed())
+		claim := &resourcev1api.ResourceClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: fakePod.Namespace},
+			Status: resourcev1api.ResourceClaimStatus{Allocation: &resourcev1api.AllocationResult{
+				Devices: resourcev1api.DeviceAllocationResult{Results: []resourcev1api.DeviceRequestAllocationResult{
+					{Request: "sriov", Driver: "example.com", Pool: "pool", Device: "vf"},
+				}},
+			}},
+		}
+		slice := &resourcev1api.ResourceSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: "sriov-slice"},
+			Spec: resourcev1api.ResourceSliceSpec{
+				Driver: "example.com", Pool: resourcev1api.ResourcePool{Name: "pool", ResourceSliceCount: 1},
+				Devices: []resourcev1api.Device{{Name: "vf", Attributes: map[resourcev1api.QualifiedName]resourcev1api.DeviceAttribute{
+					"k8s.cni.cncf.io/deviceID":     {StringValue: &deviceID},
+					"k8s.cni.cncf.io/resourceName": {StringValue: &resourceName},
+				}}},
+			},
+		}
+		_, err = clientInfo.Client.ResourceV1().ResourceClaims(fakePod.Namespace).Create(context.TODO(), claim, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = clientInfo.Client.ResourceV1().ResourceSlices().Create(context.TODO(), slice, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		failClaimLookup := true
+		clientInfo.Client.(*fake.Clientset).PrependReactor("get", "resourceclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failClaimLookup {
+				failClaimLookup = false
+				return true, nil, fmt.Errorf("temporary claim lookup failure")
+			}
+			return false, nil, nil
+		})
+
+		resourceMap, err := GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netConf.Delegates).To(HaveLen(expectedDelegates))
+		fallbackIndex := expectedDelegates - 2
+		Expect(netConf.Delegates[fallbackIndex].Conf.Type).To(Equal("bridge"))
+		Expect(netConf.Delegates[fallbackIndex].DeviceID).To(BeEmpty())
+		Expect(netConf.Delegates[fallbackIndex+1].Conf.Name).To(Equal("primary"))
+		Expect(netConf.Delegates[fallbackIndex+1].DeviceID).To(Equal(deviceID))
+		Expect(resourceMap).To(HaveKey(resourceName))
+		Expect(resourceMap[resourceName].Index).To(Equal(1))
+	},
+		Entry("for the cluster network", "cluster", 2),
+		Entry("for a configured default network", "automatic", 3),
+	)
+
 	DescribeTable("preserves a device when a default-network NAD falls back to a file", func(nadConfig string) {
 		fakePod := testutils.NewFakePod(fakePodName, "", "")
 		netConf, err := types.LoadNetConf([]byte(genericConf))
@@ -776,12 +883,20 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(os.WriteFile(filepath.Join(tmpDir, "10-automatic.conf"),
 			[]byte(`{"name":"automatic","type":"bridge","cniVersion":"0.2.0"}`), 0600)).To(Succeed())
-		resourceMap := map[string]*types.ResourceInfo{
+		seedResources := map[string]*types.ResourceInfo{
 			"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1"}},
 		}
 
-		resourceMap, err = GetDefaultNetworks(fakePod, netConf, clientInfo, resourceMap)
+		originalGetResourceClient := getResourceClientFunc
+		DeferCleanup(func() { getResourceClientFunc = originalGetResourceClient })
+		discoveryCalls := 0
+		getResourceClientFunc = func(string) (types.ResourceClient, error) {
+			discoveryCalls++
+			return &fakeResourceClient{resourceMap: seedResources}, nil
+		}
+		resourceMap, err := GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(discoveryCalls).To(Equal(1))
 		Expect(netConf.Delegates).To(HaveLen(3))
 		Expect(netConf.Delegates[1].Conf.Type).To(Equal("bridge"))
 		Expect(netConf.Delegates[1].DeviceID).To(BeEmpty())
