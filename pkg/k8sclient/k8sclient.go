@@ -308,6 +308,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 
 	// Get resourceName annotation from NetworkAttachmentDefinition
 	deviceID := ""
+	var selectedResource *types.ResourceInfo
 	resourceName, ok := customResource.GetAnnotations()[resourceNameAnnot]
 	if ok && pod != nil && pod.Name != "" && pod.Namespace != "" {
 		// ResourceName annotation is found; try to get device info from resourceMap
@@ -337,7 +338,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 			if idCount := len(entry.DeviceIDs); idCount > 0 && idCount > entry.Index {
 				deviceID = entry.DeviceIDs[entry.Index]
 				logging.Debugf("getKubernetesDelegate: podName: %s deviceID: %s", pod.Name, deviceID)
-				entry.Index++ // increment Index for next delegate
+				selectedResource = entry
 			}
 		}
 	}
@@ -352,6 +353,10 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 		return nil, resourceMap, err
 	}
 
+	// A failed NAD load can fall back to a file without using this device.
+	if selectedResource != nil {
+		selectedResource.Index++
+	}
 	return delegate, resourceMap, nil
 }
 
