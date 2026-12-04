@@ -662,6 +662,58 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet1"))
 	})
 
+	It("assigns distinct VFs from a shared resource pool", func() {
+		fakePod := testutils.NewFakePod(fakePodName, "secondary", "kube-system/primary")
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+
+		clientInfo := NewFakeClientInfo()
+		_, err = clientInfo.AddPod(fakePod)
+		Expect(err).NotTo(HaveOccurred())
+		for _, network := range [][2]string{{"kube-system", "primary"}, {"test", "secondary"}} {
+			nad := testutils.NewFakeNetAttachDefAnnotation(network[0], network[1],
+				fmt.Sprintf(`{"name":%q,"type":"mynet","cniVersion":"0.2.0"}`, network[1]))
+			_, err = clientInfo.AddNetAttachDef(nad)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		resourceMap := map[string]*types.ResourceInfo{
+			"intel.com/sriov": {
+				DeviceIDs: []string{"0000:01:00.1", "0000:01:00.2", "0000:01:00.3"},
+			},
+		}
+
+		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count).To(Equal(1))
+		Expect(netConf.Delegates).To(HaveLen(2))
+		Expect(netConf.Delegates[0].DeviceID).To(Equal("0000:01:00.1"))
+		Expect(netConf.Delegates[1].DeviceID).To(Equal("0000:01:00.2"))
+		Expect(netConf.Delegates[1].Conf.Name).To(Equal("secondary"))
+		Expect(netConf.Delegates[0].Conf.Name).To(Equal("primary"))
+		Expect(netConf.Delegates[0].MasterPlugin).To(BeTrue())
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(2))
+	})
+
+	It("leaves the device unset when a resource entry has an empty device list", func() {
+		fakePod := testutils.NewFakePod(fakePodName, "secondary", "")
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+		clientInfo := NewFakeClientInfo()
+		nad := testutils.NewFakeNetAttachDefAnnotation("test", "secondary",
+			`{"name":"secondary","type":"mynet","cniVersion":"0.2.0"}`)
+		_, err = clientInfo.AddNetAttachDef(nad)
+		Expect(err).NotTo(HaveOccurred())
+		resourceMap := map[string]*types.ResourceInfo{
+			"intel.com/sriov": {DeviceIDs: []string{}},
+		}
+
+		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count).To(Equal(1))
+		Expect(netConf.Delegates[1].DeviceID).To(BeEmpty())
+		Expect(resourceMap["intel.com/sriov"].Index).To(BeZero())
+	})
+
 	DescribeTable("preserves a device when a default-network NAD falls back to a file", func(nadConfig string) {
 		fakePod := testutils.NewFakePod(fakePodName, "", "")
 		netConf, err := types.LoadNetConf([]byte(genericConf))
