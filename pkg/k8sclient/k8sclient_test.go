@@ -662,6 +662,56 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet1"))
 	})
 
+	It("preserves the resource map initialized by a configured default network", func() {
+		fakePod := testutils.NewFakePod(fakePodName, "secondary", "")
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred())
+		netConf.Delegates = nil
+		netConf.ClusterNetwork = "cluster"
+		netConf.MultusNamespace = "kube-system"
+		netConf.DefaultNetworks = []string{"automatic1", "automatic2"}
+
+		originalGetResourceClient := getResourceClientFunc
+		DeferCleanup(func() { getResourceClientFunc = originalGetResourceClient })
+		getResourceClientFunc = func(string) (types.ResourceClient, error) {
+			return &fakeResourceClient{resourceMap: map[string]*types.ResourceInfo{
+				"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1", "0000:01:00.2", "0000:01:00.3"}},
+			}}, nil
+		}
+
+		clientInfo := NewFakeClientInfo()
+		_, err = clientInfo.AddPod(fakePod)
+		Expect(err).NotTo(HaveOccurred())
+		// The cluster network uses no resource, so the first configured default
+		// network must discover the devices and propagate its new map.
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "cluster",
+			`{"name":"cluster","type":"mynet","cniVersion":"0.2.0"}`))
+		Expect(err).NotTo(HaveOccurred())
+		for _, network := range [][2]string{{"kube-system", "automatic1"}, {"kube-system", "automatic2"}, {"test", "secondary"}} {
+			nad := testutils.NewFakeNetAttachDefAnnotation(network[0], network[1],
+				fmt.Sprintf(`{"name":%q,"type":"mynet","cniVersion":"0.2.0"}`, network[1]))
+			_, err = clientInfo.AddNetAttachDef(nad)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		resourceMap, err := GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netConf.Delegates).To(HaveLen(3))
+		Expect(netConf.Delegates[0].DeviceID).To(BeEmpty())
+		Expect(netConf.Delegates[1].DeviceID).To(Equal("0000:01:00.1"))
+		Expect(netConf.Delegates[2].DeviceID).To(Equal("0000:01:00.2"))
+		Expect(resourceMap).To(HaveKey("intel.com/sriov"))
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(2))
+
+		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count).To(Equal(1))
+		Expect(netConf.Delegates).To(HaveLen(4))
+		Expect(netConf.Delegates[3].Conf.Name).To(Equal("secondary"))
+		Expect(netConf.Delegates[3].DeviceID).To(Equal("0000:01:00.3"))
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(3))
+	})
+
 	It("fails with bad confdir", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "", "net1")
 		conf := `{
