@@ -60,6 +60,10 @@ var (
 	gitTreeState   = ""
 	releaseStatus  = ""
 	errPodNotFound = fmt.Errorf("pod not found during Multus GetPod")
+
+	getDefaultNetworksFunc         = k8s.GetDefaultNetworks
+	createCNIRuntimeConfFunc       = types.CreateCNIRuntimeConf
+	copyDeviceInfoForCNIFromDPFunc = nadutils.CopyDeviceInfoForCNIFromDP
 )
 
 // PrintVersionString ...
@@ -632,7 +636,7 @@ func delPlugins(exec invoke.Exec, pod *v1.Pod, args *skel.CmdArgs, k8sArgs *type
 	var errorstrings []string
 	for idx := lastIdx; idx >= 0; idx-- {
 		ifName := getIfname(delegates[idx], args.IfName, idx)
-		rt, cniDeviceInfoPath := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, netRt, delegates[idx])
+		rt, cniDeviceInfoPath := createCNIRuntimeConfFunc(args, k8sArgs, ifName, netRt, delegates[idx])
 		// Attempt to delete all but do not error out, instead, collect all errors.
 		if err := DelegateDel(exec, pod, delegates[idx], rt, multusNetconf); err != nil {
 			errorstrings = append(errorstrings, err.Error())
@@ -805,7 +809,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 	var resourceMap map[string]*types.ResourceInfo
 
 	if n.ClusterNetwork != "" {
-		resourceMap, err = k8s.GetDefaultNetworks(pod, n, kubeClient, resourceMap)
+		resourceMap, err = getDefaultNetworksFunc(pod, n, kubeClient, resourceMap)
 		if err != nil {
 			return nil, cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
 		}
@@ -857,9 +861,9 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 	var netStatus []nettypes.NetworkStatus
 	for idx, delegate := range n.Delegates {
 		ifName := getIfname(delegate, args.IfName, idx)
-		rt, cniDeviceInfoPath := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, n.RuntimeConfig, delegate)
+		rt, cniDeviceInfoPath := createCNIRuntimeConfFunc(args, k8sArgs, ifName, n.RuntimeConfig, delegate)
 		if cniDeviceInfoPath != "" && delegate.ResourceName != "" && delegate.DeviceID != "" {
-			err = nadutils.CopyDeviceInfoForCNIFromDP(cniDeviceInfoPath, delegate.ResourceName, delegate.DeviceID)
+			err = copyDeviceInfoForCNIFromDPFunc(cniDeviceInfoPath, delegate.ResourceName, delegate.DeviceID)
 			// Even if the filename is set, file may not be present. Ignore error,
 			// but log and in the future may need to filter on specific errors.
 			if err != nil {
@@ -1016,7 +1020,7 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 	for idx, delegate := range in.Delegates {
 		ifName := getIfname(delegate, args.IfName, idx)
 
-		rt, _ := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, in.RuntimeConfig, delegate)
+		rt, _ := createCNIRuntimeConfFunc(args, k8sArgs, ifName, in.RuntimeConfig, delegate)
 		err = DelegateCheck(exec, delegate, rt, in)
 		if err != nil {
 			return err
@@ -1090,7 +1094,7 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		// Fetch delegates again if cache is not exist and pod info can be read
 		if os.IsNotExist(err) && pod != nil {
 			if in.ClusterNetwork != "" {
-				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
+				_, err = getDefaultNetworksFunc(pod, in, kubeClient, nil)
 				if err != nil {
 					return cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
 				}
@@ -1188,7 +1192,7 @@ func CmdStatus(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo)
 	}
 
 	if n.ClusterNetwork != "" {
-		_, err = k8s.GetDefaultNetworks(nil, n, kubeClient, nil)
+		_, err = getDefaultNetworksFunc(nil, n, kubeClient, nil)
 		if err != nil {
 			return cmdErr(nil, "failed to get clusterNetwork: %v", err)
 		}
@@ -1244,7 +1248,7 @@ func CmdGC(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) err
 	}
 
 	if n.ClusterNetwork != "" {
-		_, err = k8s.GetDefaultNetworks(nil, n, kubeClient, nil)
+		_, err = getDefaultNetworksFunc(nil, n, kubeClient, nil)
 		if err != nil {
 			return cmdErr(nil, "failed to get clusterNetwork: %v", err)
 		}

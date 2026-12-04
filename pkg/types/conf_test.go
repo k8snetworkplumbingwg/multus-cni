@@ -40,6 +40,64 @@ func TestConf(t *testing.T) {
 	RunSpecs(t, "conf")
 }
 
+func TestCreateCNIRuntimeConfDeviceInfo(t *testing.T) {
+	const deviceID = "0000:21:02.1"
+	tests := []struct {
+		name            string
+		masterPlugin    bool
+		nilRuntime      bool
+		deviceID        string
+		resourceName    string
+		runtimeDeviceID string
+		wantDeviceID    string
+		wantDeviceInfo  bool
+	}{
+		{name: "default network allocated device", masterPlugin: true, deviceID: deviceID, resourceName: "example.com/vf", wantDeviceInfo: true},
+		{name: "default network device ID without resource", masterPlugin: true, deviceID: deviceID, wantDeviceInfo: true},
+		{name: "default network delegate device without runtime config", masterPlugin: true, nilRuntime: true, deviceID: deviceID, wantDeviceInfo: true},
+		{name: "secondary delegate device", deviceID: deviceID, wantDeviceID: deviceID, wantDeviceInfo: true},
+		{name: "default network runtime device", masterPlugin: true, runtimeDeviceID: deviceID, wantDeviceID: deviceID, wantDeviceInfo: true},
+		{name: "default network without device", masterPlugin: true},
+		{name: "secondary without device"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			delegate := &DelegateNetConf{
+				Name:         "test-ns/test-network",
+				MasterPlugin: tt.masterPlugin,
+				DeviceID:     tt.deviceID,
+				ResourceName: tt.resourceName,
+			}
+			rc := &RuntimeConfig{DeviceID: tt.runtimeDeviceID}
+			if tt.nilRuntime {
+				rc = nil
+			}
+			rt, deviceInfoPath := CreateCNIRuntimeConf(&skel.CmdArgs{ContainerID: "test-container"}, &K8sArgs{}, "eth0", rc, delegate)
+			wantPath := ""
+			if tt.wantDeviceInfo {
+				wantPath = netutils.GetCNIDeviceInfoPath("test-ns/test-network-test-container_eth0")
+			}
+			if deviceInfoPath != wantPath {
+				t.Errorf("device-info path = %q, want %q", deviceInfoPath, wantPath)
+			}
+			if tt.wantDeviceInfo {
+				if got := rt.CapabilityArgs["CNIDeviceInfoFile"]; got != wantPath {
+					t.Errorf("CNIDeviceInfoFile capability = %v, want %q", got, wantPath)
+				}
+			} else if _, ok := rt.CapabilityArgs["CNIDeviceInfoFile"]; ok {
+				t.Error("unexpected CNIDeviceInfoFile capability without a device")
+			}
+			if tt.wantDeviceID != "" {
+				if got := rt.CapabilityArgs["deviceID"]; got != tt.wantDeviceID {
+					t.Errorf("deviceID capability = %v, want %q", got, tt.wantDeviceID)
+				}
+			} else if _, ok := rt.CapabilityArgs["deviceID"]; ok {
+				t.Error("unexpected deviceID capability")
+			}
+		})
+	}
+}
+
 var _ = Describe("config operations", func() {
 	var testNS ns.NetNS
 	var tmpDir string
