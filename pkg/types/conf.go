@@ -476,7 +476,9 @@ func delegateRuntimeConfig(containerID string, delegate *DelegateNetConf, rc *Ru
 
 	if delegate != nil {
 		delegateRc = mergeCNIRuntimeConfig(rc, delegate)
-		if delegateRc.DeviceID != "" {
+		// mergeCNIRuntimeConfig skips delegate device IDs when MasterPlugin is set.
+		// Check the delegate too so the default network can report device-plugin information.
+		if delegateRc.DeviceID != "" || delegate.DeviceID != "" {
 			if delegateRc.CNIDeviceInfoFile != "" {
 				logging.Debugf("Warning: Existing value of CNIDeviceInfoFile will be overwritten %s", delegateRc.CNIDeviceInfoFile)
 			}

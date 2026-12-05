@@ -408,6 +408,35 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(err).To(MatchError(fmt.Sprintf("GetNetworkDelegates: failed getting the delegate: GetCNIConfig: err in GetCNIConfigFromFile: Error loading CNI config file %s: error parsing configuration: invalid character 'a' looking for beginning of value", net2Name)))
 	})
 
+	It("preserves device-plugin allocation for default network device-info", func() {
+		const resourceName = "example.com/vf"
+		const deviceID = "0000:21:02.1"
+		originalResourceClient := getResourceClientFunc
+		DeferCleanup(func() { getResourceClientFunc = originalResourceClient })
+		getResourceClientFunc = func(string) (types.ResourceClient, error) {
+			return &fakeResourceClient{resourceMap: map[string]*types.ResourceInfo{
+				resourceName: {DeviceIDs: []string{deviceID}},
+			}}, nil
+		}
+		pod := testutils.NewFakePod(fakePodName, "", "")
+		clientInfo := NewFakeClientInfo()
+		nad := testutils.NewFakeNetAttachDef(pod.Namespace, "default-net", `{"name":"default-net","type":"test-cni","cniVersion":"0.4.0"}`)
+		nad.Annotations = map[string]string{resourceNameAnnot: resourceName}
+		_, err := clientInfo.AddNetAttachDef(nad)
+		Expect(err).NotTo(HaveOccurred())
+		conf, err := types.LoadNetConf([]byte(`{"name":"multus","type":"multus","clusterNetwork":"default-net","multusNamespace":"test"}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = GetDefaultNetworks(pod, conf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conf.Delegates).To(HaveLen(1))
+		defaultNet := conf.Delegates[0]
+		Expect(defaultNet.MasterPlugin).To(BeTrue())
+		Expect(defaultNet.Name).To(Equal("test/default-net"))
+		Expect(defaultNet.DeviceID).To(Equal(deviceID))
+		Expect(defaultNet.ResourceName).To(Equal(resourceName))
+	})
+
 	It("retrieves cluster network from CRD", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "", "")
 		conf := `{
