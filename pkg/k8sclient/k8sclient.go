@@ -54,10 +54,6 @@ const (
 	networkAttachmentAnnot = "k8s.v1.cni.cncf.io/networks"
 )
 
-// getResourceClientFunc returns kubelet / device-plugin resource info for a pod.
-// It defaults to kubeletclient.GetResourceClient; unit tests replace it to avoid a real kubelet checkpoint/socket.
-var getResourceClientFunc = kubeletclient.GetResourceClient
-
 // NoK8sNetworkError indicates error, no network in kubernetes
 type NoK8sNetworkError struct {
 	message string
@@ -73,6 +69,17 @@ type ClientInfo struct {
 	// multus-thick uses these informer
 	PodInformer    cache.SharedIndexInformer
 	NetDefInformer cache.SharedIndexInformer
+
+	// GetResourceClient returns the client for pod device-plugin allocations.
+	// If nil, resource discovery uses the local kubelet.
+	GetResourceClient func() (types.ResourceClient, error)
+}
+
+func (c *ClientInfo) resourceClient() (types.ResourceClient, error) {
+	if c.GetResourceClient != nil {
+		return c.GetResourceClient()
+	}
+	return kubeletclient.GetResourceClient("")
 }
 
 // AddPod adds pod into kubernetes
@@ -314,7 +321,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 		logging.Debugf("getKubernetesDelegate: found resourceName annotation : %s", resourceName)
 
 		if resourceMap == nil {
-			ck, err := getResourceClientFunc("")
+			ck, err := client.resourceClient()
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get a ResourceClient instance: %v", err)
 			}
