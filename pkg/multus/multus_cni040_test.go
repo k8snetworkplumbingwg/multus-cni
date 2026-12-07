@@ -18,21 +18,34 @@ package multus
 //revive:disable:dot-imports
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	cni040 "github.com/containernetworking/cni/pkg/types/040"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
+	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
+	nadutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
+	k8s "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/k8sclient"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	testhelpers "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/testing"
+	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+type deviceInfoResourceClientFunc func(*v1.Pod) (map[string]*types.ResourceInfo, error)
+
+func (f deviceInfoResourceClientFunc) GetPodResourceMap(pod *v1.Pod) (map[string]*types.ResourceInfo, error) {
+	return f(pod)
+}
 
 var _ = Describe("multus operations cniVersion 0.3.1 config", func() {
 	var testNS ns.NetNS
@@ -641,6 +654,80 @@ var _ = Describe("multus operations cniVersion 0.4.0 config", func() {
 		os.Unsetenv("CNI_ARGS")
 		err := os.RemoveAll(tmpDir)
 		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("reports allocated default network device information and removes the CNI file on deletion", func() {
+		const deviceID = "0000:21:02.1"
+		// Device-info paths are shared with the host. Give this spec unique filenames
+		// so it cannot collide with live allocations or other test processes.
+		containerID := filepath.Base(tmpDir)
+		resourceName := "example.com/" + containerID
+		deviceInfo := &nettypes.DeviceInfo{
+			Type: "pci", Version: "1.0.0",
+			Pci: &nettypes.PciDevice{PciAddress: deviceID},
+		}
+		Expect(nadutils.SaveDeviceInfoForDP(resourceName, deviceID, deviceInfo)).To(Succeed())
+		DeferCleanup(nadutils.CleanDeviceInfoForDP, resourceName, deviceID)
+		cniDeviceInfoPath := nadutils.GetCNIDeviceInfoPath("test/default-net-" + containerID + "_eth0")
+		_, err := os.Stat(cniDeviceInfoPath)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+		// Remove only this spec's file if ADD or a later assertion fails. The
+		// assertion after CmdDel below verifies normal lifecycle cleanup first.
+		DeferCleanup(nadutils.CleanDeviceInfoForCNI, cniDeviceInfoPath)
+
+		DeferCleanup(k8s.SetResourceClientFuncForTesting(func(string) (types.ResourceClient, error) {
+			return deviceInfoResourceClientFunc(func(_ *v1.Pod) (map[string]*types.ResourceInfo, error) {
+				return map[string]*types.ResourceInfo{
+					resourceName: {DeviceIDs: []string{deviceID}},
+				}, nil
+			}), nil
+		}))
+
+		pod := testhelpers.NewFakePod("testpod", "", "")
+		clientInfo := NewFakeClientInfo()
+		_, err = clientInfo.AddPod(pod)
+		Expect(err).NotTo(HaveOccurred())
+		const delegateConfig = `{"name":"default-net","type":"test-cni","cniVersion":"0.4.0"}`
+		nad := testhelpers.NewFakeNetAttachDef("test", "default-net", delegateConfig)
+		nad.Annotations = map[string]string{"k8s.v1.cni.cncf.io/resourceName": resourceName}
+		_, err = clientInfo.AddNetAttachDef(nad)
+		Expect(err).NotTo(HaveOccurred())
+		args := &skel.CmdArgs{
+			ContainerID: containerID, Netns: testNS.Path(), IfName: "eth0",
+			Args:      fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", pod.Name, pod.Namespace),
+			StdinData: []byte(fmt.Sprintf(`{"name":"multus","type":"multus","cniVersion":"0.4.0","clusterNetwork":"default-net","multusNamespace":"test","cniDir":%q}`, tmpDir)),
+		}
+		fExec := newFakeExec()
+		var expectedConfig map[string]interface{}
+		Expect(json.Unmarshal([]byte(delegateConfig), &expectedConfig)).To(Succeed())
+		expectedConfig["deviceID"] = deviceID
+		expectedConfig["pciBusID"] = deviceID
+		expectedConfigJSON, err := json.Marshal(expectedConfig)
+		Expect(err).NotTo(HaveOccurred())
+		fExec.addPlugin040(nil, "eth0", string(expectedConfigJSON), &cni040.Result{
+			CNIVersion: "0.4.0",
+			Interfaces: []*cni040.Interface{{Name: "eth0", Sandbox: testNS.Path(), Mac: "0a:58:0a:c0:02:0c"}},
+		}, nil)
+		_, err = CmdAdd(args, fExec, clientInfo)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fExec.addIndex).To(Equal(1))
+		updatedPod, err := clientInfo.Client.CoreV1().Pods(pod.Namespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		var statuses []nettypes.NetworkStatus
+		Expect(json.Unmarshal([]byte(updatedPod.Annotations["k8s.v1.cni.cncf.io/network-status"]), &statuses)).To(Succeed())
+		Expect(statuses).To(HaveLen(1))
+		Expect(statuses[0].Name).To(Equal("test/default-net"))
+		Expect(statuses[0].Interface).To(Equal("eth0"))
+		Expect(statuses[0].Default).To(BeTrue())
+		Expect(statuses[0].DeviceInfo).To(Equal(deviceInfo))
+		copiedInfo, err := nadutils.LoadDeviceInfoFromCNI(cniDeviceInfoPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(copiedInfo).To(Equal(deviceInfo))
+
+		Expect(CmdDel(args, fExec, clientInfo)).To(Succeed())
+		Expect(fExec.delIndex).To(Equal(1))
+		_, err = os.Stat(cniDeviceInfoPath)
+		Expect(os.IsNotExist(err)).To(BeTrue(), "CmdDel must remove the default network device-info file")
 	})
 
 	It("executes delegates with CNI Check", func() {
