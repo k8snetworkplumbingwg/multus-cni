@@ -58,6 +58,16 @@ const (
 // It defaults to kubeletclient.GetResourceClient; unit tests replace it to avoid a real kubelet checkpoint/socket.
 var getResourceClientFunc = kubeletclient.GetResourceClient
 
+// SetResourceClientFuncForTesting replaces kubelet resource discovery and returns
+// a function that restores it. It lives outside _test.go so tests in other packages
+// can use it; Go excludes a dependency's test files when importing that package.
+// Tests using this hook must not run concurrently.
+func SetResourceClientFuncForTesting(f func(string) (types.ResourceClient, error)) (restore func()) {
+	original := getResourceClientFunc
+	getResourceClientFunc = f
+	return func() { getResourceClientFunc = original }
+}
+
 // NoK8sNetworkError indicates error, no network in kubernetes
 type NoK8sNetworkError struct {
 	message string
