@@ -1089,8 +1089,9 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 	if !useCacheConf {
 		// Fetch delegates again if cache is not exist and pod info can be read
 		if os.IsNotExist(err) && pod != nil {
+			var resourceMap map[string]*types.ResourceInfo
 			if in.ClusterNetwork != "" {
-				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
+				resourceMap, err = k8s.GetDefaultNetworks(pod, in, kubeClient, resourceMap)
 				if err != nil {
 					return cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
 				}
@@ -1099,7 +1100,7 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 			}
 
 			// Get pod annotation and so on
-			_, _, err := k8s.TryLoadPodDelegates(pod, in, kubeClient, nil)
+			_, _, err := k8s.TryLoadPodDelegates(pod, in, kubeClient, resourceMap)
 			if err != nil {
 				if len(in.Delegates) == 0 {
 					// No delegate available so send error
