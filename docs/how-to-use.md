@@ -627,7 +627,8 @@ In thin deployments the entrypoint refreshes its generated kubeconfig when the s
 When `--cleanup-config-on-exit=true` and `--multus-conf-file=auto` are specified, the entrypoint watches for changes to the primary CNI
 configuration and regenerates the Multus configuration. You can disable this watch by setting `--skip-config-watch`. If the primary
 configuration disappears, the entrypoint keeps the existing Multus configuration and waits for the primary to return. A failed regeneration
-keeps the last usable Multus configuration and is retried.
+keeps the last usable Multus configuration and is retried. Once a new configuration is published, removal of the obsolete filename is
+retried separately if it fails.
 
 You can also enable watching independently of `--cleanup-config-on-exit` using:
 

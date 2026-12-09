@@ -107,15 +107,16 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conf", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult := `{
         "cniVersion": "0.3.1",
@@ -156,15 +157,16 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conf", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult := `{
         "cniVersion": "0.3.1",
@@ -206,7 +208,8 @@ var _ = Describe("thin entrypoint testing", func() {
 		err = os.WriteFile(fmt.Sprintf("%s/10-testcni.conf", multusAutoConfigDir), []byte(masterCNIConfig), 0755)
 		Expect(err).NotTo(HaveOccurred())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
@@ -218,11 +221,11 @@ var _ = Describe("thin entrypoint testing", func() {
 			AdditionalBinDir:         "/tmp/add_bin_dir",
 			MultusCNIConfDir:         "/tmp/multus/net.d",
 			ReadinessIndicatorFile:   "/var/lib/foobar_indicator",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult := `{
         "cniVersion": "0.3.1",
@@ -267,15 +270,16 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conf", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult :=
 			`{
@@ -317,15 +321,16 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conf", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult :=
 			`{
@@ -368,15 +373,16 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conflist", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult :=
 			`{
@@ -419,7 +425,8 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/10-testcni.conflist", multusAutoConfigDir), []byte(masterCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
@@ -431,11 +438,11 @@ var _ = Describe("thin entrypoint testing", func() {
 			AdditionalBinDir:         "/tmp/add_bin_dir",
 			MultusCNIConfDir:         "/tmp/multus/net.d",
 			ReadinessIndicatorFile:   "/var/lib/foobar_indicator",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult :=
 			`{
@@ -494,16 +501,17 @@ var _ = Describe("thin entrypoint testing", func() {
 		}`
 		Expect(os.WriteFile(fmt.Sprintf("%s/%s", multusAutoConfigDir, anotherCNIConfigFileName), []byte(anotherCNIConfig), 0755)).To(Succeed())
 
-		masterConfigPath, masterConfigHash, err := (&Options{
+		var config multusConfigState
+		err = (&Options{
 			MultusAutoconfigDir:      multusAutoConfigDir,
 			MultusMasterCNIFileName:  masterCNIConfigFileName,
 			CNIConfDir:               cniConfDir,
 			MultusKubeConfigFileHost: "/etc/foobar_kubeconfig",
-		}).createMultusConfig(nil)
+		}).createMultusConfig(&config)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(masterConfigPath).NotTo(Equal(""))
-		Expect(masterConfigHash).NotTo(Equal(""))
+		Expect(config.masterPath).NotTo(Equal(""))
+		Expect(config.masterHash).NotTo(Equal(""))
 
 		expectedResult :=
 			`{

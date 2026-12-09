@@ -285,6 +285,42 @@ func TestRunKeepsActiveConfigDuringPrimaryChanges(t *testing.T) {
 	})
 }
 
+func TestRunKeepsPublishedHashWhenObsoleteRemovalFails(t *testing.T) {
+	f := newRunFixture(t)
+	writeFixture(t, f.primary, testPrimaryV031)
+	f.opt.CleanupConfigOnExit = true
+
+	synctest.Test(t, func(t *testing.T) {
+		cancel, done := f.start(t)
+		defer cancel()
+		g := gomega.NewWithT(t)
+
+		active := filepath.Join(f.opt.CNIConfDir, "00-multus.conf")
+		obsolete := filepath.Join(f.opt.CNIConfDir, "00-multus.conflist")
+		blocker := filepath.Join(obsolete, "blocker")
+		original := readFixture(t, active)
+		g.Expect(os.Mkdir(obsolete, 0700)).To(gomega.Succeed())
+		writeFixture(t, blocker, "keep the directory nonempty")
+
+		writeFixture(t, f.primary, `{"cniVersion":"0.3.1","name":"updated-primary","plugins":[{"type":"bridge"}]}`)
+		tick()
+		requireRunning(t, done)
+		g.Expect(readFixture(t, active)).To(gomega.ContainSubstring("updated-primary"))
+
+		// Cleanup is still blocked, but the watcher must notice the rollback.
+		writeFixture(t, f.primary, testPrimaryV031)
+		tick()
+		requireRunning(t, done)
+		g.Expect(readFixture(t, active)).To(gomega.Equal(original))
+
+		// Retry the pending removal without requiring another primary edit.
+		g.Expect(os.Remove(blocker)).To(gomega.Succeed())
+		tick()
+		expectMissing(t, obsolete)
+		g.Expect(readFixture(t, active)).To(gomega.Equal(original))
+	})
+}
+
 func TestCreateMultusConfigKeepsExplicitVersionPin(t *testing.T) {
 	f := newRunFixture(t)
 	writeFixture(t, f.primary, testPrimaryV100)
@@ -294,9 +330,32 @@ func TestCreateMultusConfigKeepsExplicitVersionPin(t *testing.T) {
 	writeFixture(t, sentinel, "sentinel")
 
 	f.opt.CNIVersion = "0.3.1"
-	_, _, err := f.opt.createMultusConfig(nil)
+	err := f.opt.createMultusConfig(&multusConfigState{})
 	g.Expect(err).To(gomega.HaveOccurred())
 	g.Expect(err.Error()).To(gomega.ContainSubstring(`Multus cni version is "0.3.1"`))
 	g.Expect(readFixture(t, sentinel)).To(gomega.Equal("sentinel"))
 	expectMissing(t, filepath.Join(f.opt.CNIConfDir, "00-multus.conflist"))
+}
+
+func TestCreateMultusConfigRetriesSourceRenameAfterPublication(t *testing.T) {
+	f := newRunFixture(t)
+	writeFixture(t, f.primary, testPrimaryV031)
+	f.opt.RenameConfFile = true
+	g := gomega.NewWithT(t)
+	oldSource := f.primary + ".old"
+	g.Expect(os.Mkdir(oldSource, 0700)).To(gomega.Succeed())
+
+	var config multusConfigState
+	g.Expect(f.opt.createMultusConfig(&config)).To(gomega.HaveOccurred())
+	active := filepath.Join(f.opt.CNIConfDir, "00-multus.conf")
+	before, err := os.Stat(active)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	g.Expect(os.Remove(oldSource)).To(gomega.Succeed())
+	g.Expect(f.opt.createMultusConfig(&config)).To(gomega.Succeed())
+	expectMissing(t, f.primary)
+	g.Expect(readFixture(t, oldSource)).To(gomega.Equal(testPrimaryV031))
+	after, err := os.Stat(active)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(os.SameFile(before, after)).To(gomega.BeTrue(), "retry must not republish the config")
 }
