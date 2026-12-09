@@ -622,10 +622,13 @@ In some cases, the original CNI configuration that the Multus configuration was 
 When specifying `--cleanup-config-on-exit=true` the entrypoint script will delete any generated/copied Multus configuration files when entrypoint script
 exits (upon Pod termination). This allows Multus to be safely removed from the cluster when its no longer needed.
 
-In addition, when both `--cleanup-config-on-exit=true` and `--multus-conf-file=auto` are specified, the entrypoint script will watch for changes of the
-master CNI configuration and kubeconfig. when such change detected, the script will re-genereate Multus configuration. Watch can be skipped by setting:
+In thin deployments the entrypoint refreshes its generated kubeconfig when the service account token or CA changes, even with a user-supplied Multus configuration. The flags below control watching of the primary CNI configuration only.
 
-    --skip-config-watch
+When `--cleanup-config-on-exit=true` and `--multus-conf-file=auto` are specified, the entrypoint watches for changes to the primary CNI
+configuration and regenerates the Multus configuration. You can disable this watch by setting `--skip-config-watch`. If the primary
+configuration disappears, the entrypoint keeps the existing Multus configuration and waits for the primary to return. A failed regeneration
+keeps the last usable Multus configuration and is retried. Once a new configuration is published, removal of the obsolete filename is
+retried separately if it fails.
 
 You can also enable watching independently of `--cleanup-config-on-exit` using:
 
