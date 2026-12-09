@@ -389,7 +389,7 @@ func (o Options) createMultusConfig(state *multusConfigState) error {
 
 	if bytes.Equal(state.masterHash, masterConfigFileHash) {
 		if state.masterPath != masterConfigPath {
-			state.renameMasterPending = false
+			state.renameMasterPending = o.RenameConfFile
 			state.masterPath = masterConfigPath
 		}
 		return state.renameMaster()

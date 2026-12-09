@@ -359,3 +359,28 @@ func TestCreateMultusConfigRetriesSourceRenameAfterPublication(t *testing.T) {
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(os.SameFile(before, after)).To(gomega.BeTrue(), "retry must not republish the config")
 }
+
+func TestCreateMultusConfigRenamesNewSourceWithoutRepublishing(t *testing.T) {
+	f := newRunFixture(t)
+	writeFixture(t, f.primary, testPrimaryV031)
+	f.opt.RenameConfFile = true
+	g := gomega.NewWithT(t)
+	g.Expect(os.Mkdir(f.primary+".old", 0700)).To(gomega.Succeed())
+
+	var config multusConfigState
+	g.Expect(f.opt.createMultusConfig(&config)).To(gomega.HaveOccurred())
+	active := filepath.Join(f.opt.CNIConfDir, "00-multus.conf")
+	before, err := os.Stat(active)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	// The new first source has the same contents as the published config.
+	newSource := filepath.Join(f.opt.MultusAutoconfigDir, "05-primary.conflist")
+	writeFixture(t, newSource, testPrimaryV031)
+	g.Expect(f.opt.createMultusConfig(&config)).To(gomega.Succeed())
+	expectMissing(t, newSource)
+	g.Expect(readFixture(t, newSource+".old")).To(gomega.Equal(testPrimaryV031))
+	g.Expect(readFixture(t, f.primary)).To(gomega.Equal(testPrimaryV031))
+	after, err := os.Stat(active)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(os.SameFile(before, after)).To(gomega.BeTrue(), "source change must not republish identical config")
+}
