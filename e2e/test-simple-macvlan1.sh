@@ -17,7 +17,7 @@ cleanup() {
 	exit "${cleanup_status}"
 }
 
-kubectl create -f "${manifest}"
+kubectl create -f "${manifest}" --request-timeout=30s
 trap cleanup EXIT
 kubectl wait --for=condition=ready -l app=macvlan --timeout=300s pod
 
