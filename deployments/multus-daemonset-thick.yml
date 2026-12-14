@@ -78,7 +78,6 @@ rules:
     resources:
       - pods/status
     verbs:
-      - patch
       - update
   - apiGroups:
       - "resource.k8s.io"

@@ -6,6 +6,19 @@ export PATH=${PATH}:./bin
 kubectl create -f yamls/simple-macvlan1.yml
 kubectl wait --for=condition=ready -l app=macvlan --timeout=300s pod
 
+for pod in macvlan1-worker1 macvlan1-worker2; do
+	echo "check ${pod} network-status for net1"
+	pod_json=$(kubectl get pod "${pod}" -o json)
+	if ! printf '%s\n' "${pod_json}" | jq -e '
+		(.metadata.annotations["k8s.v1.cni.cncf.io/network-status"] // "[]")
+		| fromjson
+		| any(.[]; .interface == "net1")
+	' > /dev/null; then
+		echo "${pod} is missing net1 in its network-status annotation" >&2
+		exit 1
+	fi
+done
+
 echo "check macvlan1-worker1 interface: net1"
 net=$(kubectl exec macvlan1-worker1 -- ip a show dev net1)
 if [ $? -eq 0 ];then

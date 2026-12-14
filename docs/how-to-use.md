@@ -93,8 +93,6 @@ rules:
       - network-attachment-definitions
     verbs:
       - get
-      - list
-      - watch
   - apiGroups:
       - ""
     resources:
@@ -106,7 +104,6 @@ rules:
     resources:
       - pods/status
     verbs:
-      - patch
       - update
 ---
 kind: ClusterRoleBinding
