@@ -83,12 +83,32 @@ func saveScratchNetConf(containerID, dataDir string, netconf []byte) error {
 	return err
 }
 
-func consumeScratchNetConf(containerID, dataDir string) ([]byte, string, error) {
-	logging.Debugf("consumeScratchNetConf: %s, %s", containerID, dataDir)
+// loadDelegates restores the networks selected during ADD without consuming
+// the cache. Only DEL removes it, after the delegates have been called.
+func loadDelegates(containerID, dataDir string) ([]*types.DelegateNetConf, string, error) {
+	logging.Debugf("loadDelegates: %s, %s", containerID, dataDir)
 	path := filepath.Join(dataDir, containerID)
 
 	b, err := os.ReadFile(path)
-	return b, path, err
+	if err != nil {
+		return nil, path, err
+	}
+	var delegates []*types.DelegateNetConf
+	if err := json.Unmarshal(b, &delegates); err != nil {
+		return nil, path, err
+	}
+	if len(delegates) == 0 {
+		return nil, path, fmt.Errorf("no delegates in cache")
+	}
+	for i, delegate := range delegates {
+		if delegate == nil {
+			return nil, path, fmt.Errorf("invalid cached delegate at index %d", i)
+		}
+		// These internal flags are not serialized in the scratch cache.
+		delegate.MasterPlugin = i == 0
+		delegate.ConfListPlugin = len(delegate.ConfList.Plugins) != 0
+	}
+	return delegates, path, nil
 }
 
 func getIfname(delegate *types.DelegateNetConf, argif string, idx int) string {
@@ -121,9 +141,9 @@ func getDelegateDeviceInfo(_ *types.DelegateNetConf, runtimeConf *libcni.Runtime
 }
 
 // saveDelegates writes the pod's delegate list to the scratch cache under CNIDir
-// so CmdDel can reload it when the pod is already gone from the API. Conflist
-// delegates are prepared for cache first: housekeeping Bytes are lossy, but DEL
-// from cache uses Bytes when CNINetworkConfigList is not restored (json:"-").
+// so CHECK and DEL can use it even when the pod is gone from the API. Conflist
+// delegates are prepared first because the cache stores Bytes but omits
+// CNINetworkConfigList.
 func saveDelegates(containerID, dataDir string, delegates []*types.DelegateNetConf) error {
 	logging.Debugf("saveDelegates: %s, %s, %v", containerID, dataDir, delegates)
 	for _, delegate := range delegates {
@@ -244,7 +264,7 @@ func confCheck(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.N
 
 	err = cniNet.CheckNetwork(context.Background(), conf, rt)
 	if err != nil {
-		return logging.Errorf("error in getting result from CheckNetwork: %v", err)
+		return fmt.Errorf("error in getting result from CheckNetwork: %w", err)
 	}
 
 	return err
@@ -358,7 +378,7 @@ func conflistCheck(rt *libcni.RuntimeConf, rawnetconflist []byte, cniConfList *l
 
 	err = cniNet.CheckNetworkList(context.Background(), confList, rt)
 	if err != nil {
-		return logging.Errorf("conflistCheck: error in getting result from CheckNetworkList: %v", err)
+		return fmt.Errorf("conflistCheck: error in getting result from CheckNetworkList: %w", err)
 	}
 
 	return err
@@ -537,12 +557,12 @@ func DelegateCheck(exec invoke.Exec, delegateConf *types.DelegateNetConf, rt *li
 	if delegateConf.ConfListPlugin {
 		err = conflistCheck(rt, delegateConf.Bytes, &delegateConf.CNINetworkConfigList, multusNetconf, exec)
 		if err != nil {
-			return logging.Errorf("DelegateCheck: error invoking ConflistCheck - %q: %v", delegateConf.ConfList.Name, err)
+			return fmt.Errorf("DelegateCheck: error invoking ConflistCheck - %q: %w", delegateConf.ConfList.Name, err)
 		}
 	} else {
 		err = confCheck(rt, delegateConf.Bytes, multusNetconf, exec)
 		if err != nil {
-			return logging.Errorf("DelegateCheck: error invoking DelegateCheck - %q: %v", delegateConf.Conf.Type, err)
+			return fmt.Errorf("DelegateCheck: error invoking DelegateCheck - %q: %w", delegateConf.Conf.Type, err)
 		}
 	}
 
@@ -1013,13 +1033,29 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 		return cmdErr(nil, "error getting k8s args: %v", err)
 	}
 
-	for idx, delegate := range in.Delegates {
+	// The input only contains static delegates. ADD also resolves the cluster
+	// network, default networks and attachments from pod annotations.
+	delegates, _, err := loadDelegates(args.ContainerID, in.CNIDir)
+	if err != nil {
+		if !os.IsNotExist(err) || len(in.Delegates) == 0 {
+			return cmdErr(k8sArgs, "error loading delegates for CHECK: %v", err)
+		}
+		delegates = in.Delegates
+	}
+
+	for idx, delegate := range delegates {
 		ifName := getIfname(delegate, args.IfName, idx)
 
 		rt, _ := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, in.RuntimeConfig, delegate)
 		err = DelegateCheck(exec, delegate, rt, in)
 		if err != nil {
-			return err
+			// ADD may append networks or replace the primary via a pod
+			// annotation. These networks may predate CHECK (CNI 0.4.0).
+			dynamic := idx >= len(in.Delegates) || delegate.Name != in.Delegates[idx].Name
+			if dynamic && stderrors.Is(err, libcni.ErrorCheckNotSupp) {
+				continue
+			}
+			return logging.Errorf("%v", err)
 		}
 	}
 
@@ -1066,27 +1102,11 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		logging.Errorf("Multus: GetPod failed: %v, but continue to delete", err)
 	}
 
-	// Read the cache to get delegates json for the pod
-	netconfBytes, path, err := consumeScratchNetConf(args.ContainerID, in.CNIDir)
-	useCacheConf := false
-	if err == nil {
-		in.Delegates = []*types.DelegateNetConf{}
-		if err := json.Unmarshal(netconfBytes, &in.Delegates); err != nil {
-			logging.Errorf("Multus: failed to load netconf: %v", err)
-		} else {
-			useCacheConf = true
-			// check plugins field and enable ConfListPlugin if there is
-			for _, v := range in.Delegates {
-				if len(v.ConfList.Plugins) != 0 {
-					v.ConfListPlugin = true
-				}
-			}
-			// First delegate is always the master plugin
-			in.Delegates[0].MasterPlugin = true
-		}
-	}
-
-	if !useCacheConf {
+	delegates, path, err := loadDelegates(args.ContainerID, in.CNIDir)
+	useCacheConf := err == nil
+	if useCacheConf {
+		in.Delegates = delegates
+	} else {
 		// Fetch delegates again if cache is not exist and pod info can be read
 		if os.IsNotExist(err) && pod != nil {
 			if in.ClusterNetwork != "" {
