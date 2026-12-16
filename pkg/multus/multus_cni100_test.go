@@ -557,7 +557,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	DescribeTable("executes delegates with runtimeConfigs", func(conflist bool) {
+	DescribeTable("executes delegates with runtimeConfigs", func(conflist, capabilities bool) {
 		podNet := `[{"name":"net1",
                              "mac": "c2:11:22:33:44:66",
                              "ips": [ "10.0.0.1" ],
@@ -583,6 +583,9 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		"capabilities": {"mac": true, "ips": true, "bandwidth": true, "portMappings": true},
 		"cniVersion": "1.0.0"
 	}`
+		if !capabilities {
+			net1 = `{"name":"net1","type":"mynet","cniVersion":"1.0.0"}`
+		}
 		if conflist {
 			net1 = fmt.Sprintf(`{"name":"net1","cniVersion":"1.0.0","plugins":[%s]}`, net1)
 		}
@@ -650,8 +653,15 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		},
 		"cniVersion": "1.0.0"
 	}`
+		if !capabilities {
+			expectedNet1 = net1
+		}
+		expectedEnv := []string{
+			fmt.Sprintf("CNI_ARGS=IgnoreUnknown=true;K8S_POD_NAMESPACE=%s;K8S_POD_NAME=%s;"+
+				"K8S_POD_INFRA_CONTAINER_ID=;K8S_POD_UID=;MAC=c2:11:22:33:44:66;IP=10.0.0.1", fakePod.Namespace, fakePod.Name),
+		}
 		fExec.addPlugin100(nil, "eth0", expectedConf1, expectedResult1, nil)
-		fExec.addPlugin100(nil, "net1", expectedNet1, &cni100.Result{
+		fExec.addPlugin100(expectedEnv, "net1", expectedNet1, &cni100.Result{
 			CNIVersion: "1.0.0",
 			IPs: []*cni100.IPConfig{{
 				Address: *testhelpers.EnsureCIDR("1.1.1.3/24"),
@@ -681,12 +691,13 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(delegates[1].BandwidthRequest).To(BeNil())
 		Expect(delegates[1].PortMappingsRequest).To(BeNil())
 
-		By("passing the same annotation runtime config to CHECK as to ADD")
+		By("passing the same CNI_ARGS and runtime config to CHECK as to ADD")
 		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
 		Expect(fExec.chkIndex).To(Equal(len(fExec.plugins)))
 	},
-		Entry("for a single plugin", false),
-		Entry("for a conflist", true),
+		Entry("for a single plugin", false, true),
+		Entry("for a single plugin without capabilities", false, false),
+		Entry("for a conflist", true, true),
 	)
 
 	It("executes delegates and kubernetes networks", func() {
