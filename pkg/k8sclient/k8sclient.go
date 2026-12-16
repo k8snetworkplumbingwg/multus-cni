@@ -49,7 +49,6 @@ import (
 )
 
 const (
-	resourceNameAnnot      = "k8s.v1.cni.cncf.io/resourceName"
 	defaultNetAnnot        = "v1.multus-cni.io/default-network"
 	networkAttachmentAnnot = "k8s.v1.cni.cncf.io/networks"
 )
@@ -306,12 +305,17 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 		return nil, resourceMap, logging.Errorf("getKubernetesDelegate: %s", errMsg)
 	}
 
-	// Get resourceName annotation from NetworkAttachmentDefinition
 	deviceID := ""
-	resourceName, ok := customResource.GetAnnotations()[resourceNameAnnot]
-	if ok && pod != nil && pod.Name != "" && pod.Namespace != "" {
-		// ResourceName annotation is found; try to get device info from resourceMap
-		logging.Debugf("getKubernetesDelegate: found resourceName annotation : %s", resourceName)
+	resourceName, err := netutils.GetResourceName(customResource, net.ResourceNameRequest)
+	if err != nil {
+		if client != nil {
+			client.Eventf(pod, v1.EventTypeWarning, "ResourceNameNotAllowed", "%s", err.Error())
+		}
+		return nil, resourceMap, logging.Errorf("getKubernetesDelegate: %v", err)
+	}
+	if resourceName != "" && pod != nil && pod.Name != "" && pod.Namespace != "" {
+		// ResourceName is set; try to get device info from resourceMap
+		logging.Debugf("getKubernetesDelegate: using resourceName : %s", resourceName)
 
 		if resourceMap == nil {
 			ck, err := getResourceClientFunc("")
