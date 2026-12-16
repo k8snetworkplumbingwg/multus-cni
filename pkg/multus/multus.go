@@ -250,6 +250,20 @@ func confAdd(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.Net
 	return result, nil
 }
 
+// libcni supplies prevResult during CHECK, but the caller must replay ADD's
+// capabilities. The Multus scratch cache omits bandwidth and port mappings.
+func restoreCheckCapabilities(rt, cached *libcni.RuntimeConf, err error) {
+	if err != nil {
+		// Older libcni caches contain only a result. Let CHECK decode that
+		// format and report any errors reading the result or running the plugin.
+		logging.Debugf("could not load cached capabilities for %s: %v", rt.IfName, err)
+		return
+	}
+	if cached != nil {
+		rt.CapabilityArgs = cached.CapabilityArgs
+	}
+}
+
 func confCheck(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.NetConf, exec invoke.Exec) error {
 	logging.Debugf("confCheck: %v, %s", rt, string(rawNetconf))
 
@@ -262,6 +276,10 @@ func confCheck(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.N
 		return logging.Errorf("error in converting the raw bytes to conf: %v", err)
 	}
 
+	if len(conf.Network.Capabilities) != 0 {
+		_, cached, cacheErr := cniNet.GetNetworkCachedConfig(conf, rt)
+		restoreCheckCapabilities(rt, cached, cacheErr)
+	}
 	err = cniNet.CheckNetwork(context.Background(), conf, rt)
 	if err != nil {
 		return fmt.Errorf("error in getting result from CheckNetwork: %w", err)
@@ -376,6 +394,10 @@ func conflistCheck(rt *libcni.RuntimeConf, rawnetconflist []byte, cniConfList *l
 		}
 	}
 
+	if !confList.DisableCheck {
+		_, cached, cacheErr := cniNet.GetNetworkListCachedConfig(confList, rt)
+		restoreCheckCapabilities(rt, cached, cacheErr)
+	}
 	err = cniNet.CheckNetworkList(context.Background(), confList, rt)
 	if err != nil {
 		return fmt.Errorf("conflistCheck: error in getting result from CheckNetworkList: %w", err)

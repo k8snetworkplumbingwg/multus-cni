@@ -557,7 +557,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	It("executes delegates with runtimeConfigs", func() {
+	DescribeTable("executes delegates with runtimeConfigs", func(conflist bool) {
 		podNet := `[{"name":"net1",
                              "mac": "c2:11:22:33:44:66",
                              "ips": [ "10.0.0.1" ],
@@ -583,6 +583,9 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		"capabilities": {"mac": true, "ips": true, "bandwidth": true, "portMappings": true},
 		"cniVersion": "1.0.0"
 	}`
+		if conflist {
+			net1 = fmt.Sprintf(`{"name":"net1","cniVersion":"1.0.0","plugins":[%s]}`, net1)
+		}
 		args := &skel.CmdArgs{
 			ContainerID: "123456789",
 			Netns:       testNS.Path(),
@@ -671,10 +674,20 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		// plugin 1 is the masterplugin
 		Expect(reflect.DeepEqual(r, expectedResult1)).To(BeTrue())
 
+		By("checking the scratch cache lacks bandwidth and port mappings as in older releases")
+		delegates, _, err := loadDelegates(args.ContainerID, tmpDir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delegates).To(HaveLen(2))
+		Expect(delegates[1].BandwidthRequest).To(BeNil())
+		Expect(delegates[1].PortMappingsRequest).To(BeNil())
+
 		By("passing the same annotation runtime config to CHECK as to ADD")
 		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
 		Expect(fExec.chkIndex).To(Equal(len(fExec.plugins)))
-	})
+	},
+		Entry("for a single plugin", false),
+		Entry("for a conflist", true),
+	)
 
 	It("executes delegates and kubernetes networks", func() {
 		fakePod := testhelpers.NewFakePod("testpod", "net1,net2", "")
@@ -960,6 +973,23 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		fExec.plugins["net2"].err = errors.New("unexpected disabled CHECK")
 		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
 		Expect(fExec.chkIndex).To(Equal(2))
+
+		By("letting libcni handle a legacy result-only cache")
+		path := filepath.Join(tmpDir, "results", "primary-"+args.ContainerID+"-eth0")
+		Expect(path).To(BeAnExistingFile())
+		Expect(os.WriteFile(path, []byte(`{"cniVersion":"1.0.0"}`), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(4))
+
+		By("reporting a malformed result instead of skipping the check")
+		Expect(os.WriteFile(path, []byte("{"), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(HaveOccurred())
+		Expect(fExec.chkIndex).To(Equal(4))
+
+		By("still calling the plugin without a cached result")
+		Expect(os.Remove(path)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(6))
 	})
 
 	It("does not report successful CHECK without a usable cluster network cache", func() {
