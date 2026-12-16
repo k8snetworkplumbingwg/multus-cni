@@ -20,10 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync"
 	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
@@ -31,6 +31,7 @@ import (
 	cni100 "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
+	k8s "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/k8sclient"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	testhelpers "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/testing"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
@@ -39,13 +40,22 @@ import (
 	. "github.com/onsi/gomega"
 
 	kapi "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	informerfactory "k8s.io/client-go/informers"
 	v1coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	netdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	netdefclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
+	netfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	netdefinformer "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions"
 	netdefinformerv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions/k8s.cni.cncf.io/v1"
 )
@@ -964,7 +974,155 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(fExec.delIndex).To(Equal(len(fExec.plugins)))
 	})
 
-	It("executes clusterNetwork delegate with a shared informer if pod is not immediately found", func() {
+	Context("refreshing Pod network selections during ADD", func() {
+		defaultConfig := `{"cniVersion":"1.0.0","name":"default","type":"bridge"}`
+		config := `{"cniVersion":"1.0.0","name":"rail-a","type":"sriov","deviceID":"0000:03:00.1"}`
+		var pod *kapi.Pod
+		var fKubeClient *k8s.ClientInfo
+		var podInformer, netdefInformer cache.SharedIndexInformer
+		var args *skel.CmdArgs
+		var fExec *fakeExec
+
+		// withResourceClaims makes a pod look like a DRA pod. Resource claims in
+		// the spec are present from pod creation, so the informer copy carries
+		// them and that is what the refresh condition is evaluated against.
+		withResourceClaims := func(p *kapi.Pod) *kapi.Pod {
+			p.Spec.ResourceClaims = []kapi.PodResourceClaim{{Name: "devices"}}
+			return p
+		}
+
+		// withExtendedResourceClaimStatus models a DRA-backed extended resource
+		// request: spec.resourceClaims stays empty and the implicit ResourceClaim
+		// is recorded in the status by the scheduler.
+		withExtendedResourceClaimStatus := func(p *kapi.Pod) *kapi.Pod {
+			p.Status.ExtendedResourceClaimStatus = &kapi.PodExtendedResourceClaimStatus{ResourceClaimName: "generated-claim"}
+			return p
+		}
+
+		BeforeEach(func() {
+			pod = withResourceClaims(testhelpers.NewFakePod("testpod", "rail-a@net1", ""))
+			fKubeClient = NewFakeClientInfo()
+			_, err := fKubeClient.AddPod(pod)
+			Expect(err).NotTo(HaveOccurred())
+			podInformer = cache.NewSharedIndexInformer(&cache.ListWatch{}, &kapi.Pod{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			Expect(podInformer.GetStore().Add(withResourceClaims(testhelpers.NewFakePod(pod.Name, "", "")))).To(Succeed())
+			netdefInformer = cache.NewSharedIndexInformer(&cache.ListWatch{}, &netdefv1.NetworkAttachmentDefinition{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			Expect(netdefInformer.GetStore().Add(testhelpers.NewFakeNetAttachDef("test", "rail-a", config))).To(Succeed())
+			fKubeClient.SetK8sClientInformers(podInformer, netdefInformer)
+			args = &skel.CmdArgs{
+				ContainerID: "live-read-container", Netns: testNS.Path(), IfName: "eth0",
+				Args:      fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s;K8S_POD_UID=%s", pod.Name, pod.Namespace, pod.UID),
+				StdinData: []byte(fmt.Sprintf(`{"cniVersion":"1.0.0","name":"multus","type":"multus","cniDir":%q,"delegates":[%s]}`, tmpDir, defaultConfig)),
+			}
+			fExec = newFakeExec()
+			fExec.addPlugin100(nil, "eth0", defaultConfig, &cni100.Result{CNIVersion: "1.0.0"}, nil)
+			fExec.addPlugin100(nil, "net1", config, &cni100.Result{CNIVersion: "1.0.0"}, nil)
+		})
+
+		DescribeTable("uses the fresh selection and cached NAD", func(cachedSelection string, staticPod bool) {
+			cachedPod := withResourceClaims(testhelpers.NewFakePod(pod.Name, cachedSelection, ""))
+			Expect(podInformer.GetStore().Update(cachedPod)).To(Succeed())
+			if staticPod {
+				pod.UID = "mirror-pod-uid"
+				pod.Annotations[k8s.ConfigSourceAnnotationKey] = "file"
+				_, err := fKubeClient.Client.CoreV1().Pods(pod.Namespace).Update(ctx, pod, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			_, err := CmdAdd(args, fExec, fKubeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fExec.addIndex).To(Equal(2))
+			Expect(fKubeClient.PodInformer).To(BeIdenticalTo(podInformer))
+			Expect(fKubeClient.NetDefInformer).To(BeIdenticalTo(netdefInformer))
+			Expect(cachedPod.Annotations).To(Equal(testhelpers.NewFakePod(pod.Name, cachedSelection, "").Annotations))
+			Expect(fKubeClient.NetClient.(*netfake.Clientset).Actions()).To(BeEmpty())
+		},
+			Entry("when the cached Pod lacks the network selection", "", false),
+			Entry("when the cached Pod has an old network selection", "old-network@net1", false),
+			Entry("when a static Pod has a different mirror UID", "", true),
+		)
+
+		It("appends the networks the live API adds on top of the cached selection", func() {
+			// The cached Pod carries one network; the DRA patch appends a second one.
+			config2 := `{"cniVersion":"1.0.0","name":"rail-b","type":"sriov","deviceID":"0000:03:00.2"}`
+			Expect(netdefInformer.GetStore().Add(testhelpers.NewFakeNetAttachDef("test", "rail-b", config2))).To(Succeed())
+			fExec.addPlugin100(nil, "net2", config2, &cni100.Result{CNIVersion: "1.0.0"}, nil)
+
+			Expect(podInformer.GetStore().Update(withResourceClaims(testhelpers.NewFakePod(pod.Name, "rail-a@net1", "")))).To(Succeed())
+			livePod := withResourceClaims(testhelpers.NewFakePod(pod.Name, "rail-a@net1,rail-b@net2", ""))
+			_, err := fKubeClient.Client.CoreV1().Pods(pod.Namespace).Update(ctx, livePod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			_, err = CmdAdd(args, fExec, fKubeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fExec.addIndex).To(Equal(3), "default plus both live networks must run")
+			Expect(fKubeClient.NetClient.(*netfake.Clientset).Actions()).To(BeEmpty())
+		})
+
+		DescribeTable("handles live Pod refresh failures before executing delegates", func(livePod *kapi.Pod, apiErr error, expectedError string) {
+			fKubeClient.Client.(*fake.Clientset).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, livePod, apiErr
+			})
+
+			result, err := CmdAdd(args, fExec, fKubeClient)
+			if expectedError != "" {
+				Expect(err).To(MatchError(ContainSubstring(expectedError)))
+				Expect(result).To(BeNil())
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.Version()).To(Equal("1.0.0"))
+			}
+			Expect(fExec.addIndex).To(BeZero())
+			Expect(fExec.delIndex).To(BeZero())
+		},
+			Entry("returns API errors without using stale annotations", nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "testpod", errors.New("denied")), "forbidden"),
+			Entry("rejects a replacement Pod UID", &kapi.Pod{ObjectMeta: metav1.ObjectMeta{UID: "replacement-uid"}}, nil, `expected pod UID "testUID" but got "replacement-uid"`),
+			Entry("returns an empty result when the Pod was deleted", nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "testpod"), ""),
+		)
+
+		It("bounds the live Pod refresh with a deadline", func() {
+			var deadline time.Time
+			apiClient, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "http://api.test"}, restfake.CreateHTTPClient(func(request *http.Request) (*http.Response, error) {
+				deadline, _ = request.Context().Deadline()
+				return nil, errors.New("API read failed")
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			fKubeClient.Client = apiClient
+
+			_, err = CmdAdd(args, fExec, fKubeClient)
+			Expect(err).To(MatchError(ContainSubstring("API read failed")))
+			Expect(deadline).NotTo(BeZero())
+			Expect(fExec.addIndex).To(BeZero())
+		})
+
+		It("keeps the cached selection for a Pod without resource claims", func() {
+			// Pods without resource claims are never patched mid-flight: ADD must
+			// use the cached selection and must not read the Pod from the API.
+			fKubeClient.Client.(*fake.Clientset).PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				Fail("live Pod read without resource claims")
+				return true, nil, nil
+			})
+			Expect(podInformer.GetStore().Update(testhelpers.NewFakePod(pod.Name, "rail-a@net1", ""))).To(Succeed())
+
+			_, err := CmdAdd(args, fExec, fKubeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fExec.addIndex).To(Equal(2), "the cached selection must be used")
+		})
+
+		It("uses the fresh selection for a Pod with only a DRA-backed extended-resource claim", func() {
+			// An extended resource request backed by DRA leaves spec.resourceClaims
+			// empty; only the scheduler-generated claim in the status marks the Pod.
+			cachedPod := withExtendedResourceClaimStatus(testhelpers.NewFakePod(pod.Name, "old-network@net1", ""))
+			Expect(podInformer.GetStore().Update(cachedPod)).To(Succeed())
+
+			_, err := CmdAdd(args, fExec, fKubeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fExec.addIndex).To(Equal(2), "the patched live selection must be used")
+			Expect(cachedPod.Annotations).To(Equal(testhelpers.NewFakePod(pod.Name, "old-network@net1", "").Annotations))
+		})
+	})
+
+	It("executes clusterNetwork delegate after the Pod appears in the informer", func() {
 		fakePod := testhelpers.NewFakePod("testpod", "", "kube-system/net1")
 		net1 := `{
 		"name": "net1",
@@ -1010,20 +1168,17 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		err = netdefInformer.GetStore().Add(netDef)
 		Expect(err).NotTo(HaveOccurred())
 
-		// Add pod AFTER a delay to simulate "pod not immediately found" scenario.
-		// Add to both fake client and informer cache when it becomes available.
-		wg := sync.WaitGroup{}
-		wg.Add(1)
-		go func() {
-			wg.Done()
-			time.Sleep(1 * time.Second)
-			fKubeClient.AddPod(fakePod)
-			podInformer.GetStore().Add(fakePod)
-		}()
-		wg.Wait()
+		_, err = fKubeClient.AddPod(fakePod)
+		Expect(err).NotTo(HaveOccurred())
+		podReady := make(chan error, 1)
+		timer := time.AfterFunc(informerPollDuration, func() {
+			podReady <- podInformer.GetStore().Add(fakePod)
+		})
+		defer timer.Stop()
 
 		result, err := CmdAdd(args, fExec, fKubeClient)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(<-podReady).To(Succeed())
 		Expect(fExec.addIndex).To(Equal(len(fExec.plugins)))
 		Expect(reflect.DeepEqual(result, expectedResult1)).To(BeTrue())
 
