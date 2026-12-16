@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -152,6 +153,38 @@ var _ = Describe(suiteName, func() {
 			Expect(os.Setenv("CNI_COMMAND", "GC")).NotTo(HaveOccurred())
 			Expect(os.Setenv("CNI_ARGS", "")).NotTo(HaveOccurred())
 			Expect(api.CmdGC(cniCmdArgs("", "", "", referenceConfig(thickPluginRunDir)))).To(Succeed())
+		})
+	})
+
+	Context("STATUS when daemon socket is unavailable", func() {
+		BeforeEach(func() {
+			Expect(FilesystemPreRequirements(thickPluginRunDir)).To(Succeed())
+			os.Unsetenv("CNI_CONTAINERID")
+			os.Unsetenv("CNI_NETNS")
+			os.Unsetenv("CNI_ARGS")
+		})
+
+		AfterEach(func() {
+			os.Unsetenv("CNI_COMMAND")
+			os.Unsetenv("CNI_ARGS")
+		})
+
+		// Regression guard: STATUS must fail fast via CheckAPIReadyNow.
+		// WaitUntilAPIReady would poll for up to 60s and blow this deadline.
+		It("fails within a short deadline", func() {
+			Expect(os.Setenv("CNI_COMMAND", "STATUS")).NotTo(HaveOccurred())
+
+			done := make(chan error, 1)
+			go func() {
+				done <- api.CmdStatus(cniCmdArgs("", "", "", referenceConfig(thickPluginRunDir)))
+			}()
+
+			select {
+			case err := <-done:
+				Expect(err).To(HaveOccurred())
+			case <-time.After(2 * time.Second):
+				Fail("CmdStatus blocked longer than 2s; expected CheckAPIReadyNow fail-fast, not WaitUntilAPIReady 60s poll")
+			}
 		})
 	})
 
