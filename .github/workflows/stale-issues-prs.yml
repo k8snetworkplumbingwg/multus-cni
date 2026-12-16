@@ -1,0 +1,24 @@
+name: 'Close stale issues and PRs'
+on:
+  schedule:
+    - cron: '30 1 * * *'
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@5bef64f19d7facfb25b37b414482c7164d639639 # v9
+        with:
+          days-before-stale: 180
+          days-before-close: 30
+          stale-issue-label: 'lifecycle/stale'
+          stale-pr-label: 'lifecycle/stale'
+          close-issue-label: 'lifecycle/rotten'
+          close-pr-label: 'lifecycle/rotten'
+          exempt-issue-labels: 'lifecycle/frozen,priority/critical-urgent'
+          exempt-pr-labels: 'lifecycle/frozen,do-not-merge/hold'
+          exempt-draft-pr: true
+          stale-issue-message: 'This issue is stale because it has been open 180 days with no activity. It will be closed in 30 days unless the stale label is removed or activity resumes. Use /lifecycle frozen to exempt it.'
+          stale-pr-message: 'This pull request is stale because it has been open 180 days with no activity. It will be closed in 30 days unless the stale label is removed, it is marked lifecycle/frozen, or activity resumes.'

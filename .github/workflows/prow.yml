@@ -1,0 +1,56 @@
+name: "Prow github actions"
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [.github/prow.yaml]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  statuses: write
+  actions: write
+
+jobs:
+  execute:
+    if: github.event_name == 'issue_comment'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: cncf/prow-github-actions@a192ee15687d4ede4d553ff0929b2b296666afd7 # v3.5.0
+        with:
+          prow-commands: '/assign
+            /unassign
+            /approve
+            /retitle
+            /area
+            /kind
+            /priority
+            /remove
+            /lgtm
+            /close
+            /reopen
+            /lock
+            /milestone
+            /hold
+            /cc
+            /uncc
+            /lifecycle
+            /help
+            /good-first-issue
+            /retest
+            /test
+            /ok-to-test
+            /meow'
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+  label-sync:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: cncf/prow-github-actions@a192ee15687d4ede4d553ff0929b2b296666afd7 # v3.5.0
+        with:
+          jobs: label-sync
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
