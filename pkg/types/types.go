@@ -107,8 +107,8 @@ type DelegateNetConf struct {
 	MacRequest            string          `json:"macRequest,omitempty"`
 	InfinibandGUIDRequest string          `json:"infinibandGUIDRequest,omitempty"`
 	IPRequest             []string        `json:"ipRequest,omitempty"`
-	PortMappingsRequest   []*PortMapEntry `json:"-"`
-	BandwidthRequest      *BandwidthEntry `json:"-"`
+	PortMappingsRequest   []*PortMapEntry `json:"portMappingsRequest,omitzero"`
+	BandwidthRequest      *BandwidthEntry `json:"bandwidthRequest,omitempty"`
 	GatewayRequest        *[]net.IP       `json:"default-route,omitempty"`
 	IsFilterV4Gateway     bool
 	IsFilterV6Gateway     bool

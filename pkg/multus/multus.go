@@ -91,18 +91,18 @@ func loadDelegates(containerID, dataDir string) ([]*types.DelegateNetConf, strin
 
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, path, err
+		return nil, path, fmt.Errorf("read delegate cache: %w", err)
 	}
 	var delegates []*types.DelegateNetConf
 	if err := json.Unmarshal(b, &delegates); err != nil {
-		return nil, path, err
+		return nil, path, fmt.Errorf("decode delegate cache %q: %w", path, err)
 	}
 	if len(delegates) == 0 {
-		return nil, path, fmt.Errorf("no delegates in cache")
+		return nil, path, fmt.Errorf("no delegates in cache %q", path)
 	}
 	for i, delegate := range delegates {
 		if delegate == nil {
-			return nil, path, fmt.Errorf("invalid cached delegate at index %d", i)
+			return nil, path, fmt.Errorf("invalid delegate at index %d in cache %q", i, path)
 		}
 		// These internal flags are not serialized in the scratch cache.
 		delegate.MasterPlugin = i == 0
@@ -1037,7 +1037,7 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 	// network, default networks and attachments from pod annotations.
 	delegates, _, err := loadDelegates(args.ContainerID, in.CNIDir)
 	if err != nil {
-		if !os.IsNotExist(err) || len(in.Delegates) == 0 {
+		if !stderrors.Is(err, os.ErrNotExist) || len(in.Delegates) == 0 {
 			return cmdErr(k8sArgs, "error loading delegates for CHECK: %v", err)
 		}
 		delegates = in.Delegates
@@ -1055,7 +1055,8 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 			if dynamic && stderrors.Is(err, libcni.ErrorCheckNotSupp) {
 				continue
 			}
-			return logging.Errorf("%v", err)
+			logging.Errorf("%v", err)
+			return err
 		}
 	}
 
@@ -1108,7 +1109,7 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		in.Delegates = delegates
 	} else {
 		// Fetch delegates again if cache is not exist and pod info can be read
-		if os.IsNotExist(err) && pod != nil {
+		if stderrors.Is(err, os.ErrNotExist) && pod != nil {
 			if in.ClusterNetwork != "" {
 				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
 				if err != nil {

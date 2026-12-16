@@ -588,16 +588,18 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			Netns:       testNS.Path(),
 			IfName:      "eth0",
 			Args:        fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", fakePod.ObjectMeta.Name, fakePod.ObjectMeta.Namespace),
-			StdinData: []byte(`{
+			StdinData: []byte(fmt.Sprintf(`{
 	    "name": "node-cni-network",
 	    "type": "multus",
+	    "cniVersion": "1.0.0",
+	    "cniDir": %q,
 	    "kubeconfig": "/etc/kubernetes/node-kubeconfig.yaml",
 	    "delegates": [{
 	        "name": "weave1",
 	        "cniVersion": "1.0.0",
 	        "type": "weave-net"
 	    }]
-	}`),
+	}`, tmpDir)),
 		}
 
 		fExec := newFakeExec()
@@ -669,6 +671,9 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		// plugin 1 is the masterplugin
 		Expect(reflect.DeepEqual(r, expectedResult1)).To(BeTrue())
 
+		By("passing the same annotation runtime config to CHECK as to ADD")
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(len(fExec.plugins)))
 	})
 
 	It("executes delegates and kubernetes networks", func() {
@@ -920,7 +925,8 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 
 	It("checks cached conflists and skips networks that do not support CHECK", func() {
 		client := NewFakeClientInfo()
-		client.AddPod(testhelpers.NewFakePod("testpod", "", ""))
+		_, err := client.AddPod(testhelpers.NewFakePod("testpod", "", ""))
+		Expect(err).NotTo(HaveOccurred())
 		args := &skel.CmdArgs{
 			ContainerID: "check-cache",
 			Netns:       testNS.Path(),
@@ -947,7 +953,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		fExec.addPlugin100(nil, "net1", "", result, nil)
 		fExec.addPlugin100(nil, "net2", "", result, nil)
 		fExec.addPlugin100(nil, "net3", `{"name":"extra","type":"macvlan","cniVersion":"0.4.0"}`, result, nil)
-		_, err := CmdAdd(args, fExec, client)
+		_, err = CmdAdd(args, fExec, client)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fExec.addIndex).To(Equal(4))
 		fExec.plugins["net1"].err = errors.New("unexpected legacy CHECK")
@@ -962,10 +968,11 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			IfName:      "eth0",
 			StdinData:   []byte(fmt.Sprintf(`{"clusterNetwork":"primary","cniDir":%q}`, tmpDir)),
 		}
-		Expect(CmdCheck(args, newFakeExec(), nil)).To(HaveOccurred())
+		cachePath := filepath.Join(tmpDir, args.ContainerID)
+		Expect(CmdCheck(args, newFakeExec(), nil)).To(MatchError(ContainSubstring(cachePath)))
 		for _, data := range []string{"[", "[]", "[null]"} {
 			Expect(saveScratchNetConf(args.ContainerID, tmpDir, []byte(data))).To(Succeed())
-			Expect(CmdCheck(args, newFakeExec(), nil)).To(HaveOccurred())
+			Expect(CmdCheck(args, newFakeExec(), nil)).To(MatchError(ContainSubstring(cachePath)))
 		}
 	})
 
@@ -1167,7 +1174,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 
 		By("propagating CHECK errors from the pod's secondary network")
 		fExec.plugins["net1"].err = errors.New("secondary network unavailable")
-		Expect(CmdCheck(args, fExec, nil)).To(MatchError(ContainSubstring("secondary network unavailable")))
+		Expect(CmdCheck(args, fExec, nil)).To(MatchError(fExec.plugins["net1"].err))
 		Expect(fExec.chkIndex).To(Equal(2))
 		fExec.plugins["net1"].err = nil
 
