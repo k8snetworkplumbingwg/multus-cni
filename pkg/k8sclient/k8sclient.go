@@ -300,7 +300,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 	customResource, err := client.GetNetAttachDef(net.Namespace, net.Name)
 	if err != nil {
 		errMsg := fmt.Sprintf("cannot find a network-attachment-definition (%s) in namespace (%s): %v", net.Name, net.Namespace, err)
-		if client != nil {
+		if pod != nil {
 			client.Eventf(pod, v1.EventTypeWarning, "NoNetworkFound", "%s", errMsg)
 		}
 		return nil, resourceMap, logging.Errorf("getKubernetesDelegate: %s", errMsg)
@@ -308,6 +308,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 
 	// Get resourceName annotation from NetworkAttachmentDefinition
 	deviceID := ""
+	var selectedResource *types.ResourceInfo
 	resourceName, ok := customResource.GetAnnotations()[resourceNameAnnot]
 	if ok && pod != nil && pod.Name != "" && pod.Namespace != "" {
 		// ResourceName annotation is found; try to get device info from resourceMap
@@ -318,16 +319,19 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get a ResourceClient instance: %v", err)
 			}
-			resourceMap, err = ck.GetPodResourceMap(pod)
+			discoveredResources, err := ck.GetPodResourceMap(pod)
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get resourceMap from ResourceClient: %v", err)
 			}
 
 			dc := draclient.NewClient(client.Client.ResourceV1())
-			err = dc.GetPodResourceMap(context.TODO(), pod, resourceMap)
+			err = dc.GetPodResourceMap(context.TODO(), pod, discoveredResources)
 			if err != nil {
 				return nil, resourceMap, logging.Errorf("getKubernetesDelegate: failed to get resourceMap from DRA client: %v", err)
 			}
+
+			// A file fallback must not pass incomplete discovery to later networks.
+			resourceMap = discoveredResources
 
 			logging.Debugf("getKubernetesDelegate: resourceMap instance: %+v", resourceMap)
 		}
@@ -337,7 +341,7 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 			if idCount := len(entry.DeviceIDs); idCount > 0 && idCount > entry.Index {
 				deviceID = entry.DeviceIDs[entry.Index]
 				logging.Debugf("getKubernetesDelegate: podName: %s deviceID: %s", pod.Name, deviceID)
-				entry.Index++ // increment Index for next delegate
+				selectedResource = entry
 			}
 		}
 	}
@@ -352,6 +356,10 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 		return nil, resourceMap, err
 	}
 
+	// A failed NAD load can fall back to a file without using this device.
+	if selectedResource != nil {
+		selectedResource.Index++
+	}
 	return delegate, resourceMap, nil
 }
 
@@ -387,7 +395,7 @@ func TryLoadPodDelegates(pod *v1.Pod, conf *types.NetConf, clientInfo *ClientInf
 		return 0, nil, nil
 	}
 
-	delegate, err := tryLoadK8sPodDefaultNetwork(clientInfo, pod, conf)
+	delegate, resourceMap, err := tryLoadK8sPodDefaultNetwork(clientInfo, pod, conf, resourceMap)
 	if err != nil {
 		return 0, nil, logging.Errorf("TryLoadPodDelegates: error in loading K8s cluster default network from pod annotation: %v", err)
 	}
@@ -497,7 +505,7 @@ func isValidNamespaceReference(targetns string, allowednamespaces []string) bool
 	return false
 }
 
-// getNetDelegate loads delegate network for clusterNetwork/defaultNetworks
+// getNetDelegate loads a clusterNetwork/defaultNetworks delegate.
 func getNetDelegate(client *ClientInfo, pod *v1.Pod, netname, confdir, namespace string, resourceMap map[string]*types.ResourceInfo) (*types.DelegateNetConf, map[string]*types.ResourceInfo, error) {
 	logging.Debugf("getNetDelegate: %v, %v, %v, %s", client, netname, confdir, namespace)
 	var configBytes []byte
@@ -682,7 +690,20 @@ func GetDefaultNetworks(pod *v1.Pod, conf *types.NetConf, kubeClient *ClientInfo
 		return resourceMap, nil
 	}
 
-	delegate, resourceMap, err := getNetDelegate(kubeClient, pod, conf.ClusterNetwork, conf.ConfDir, conf.MultusNamespace, resourceMap)
+	clusterResourceMap := resourceMap
+	overridden := false
+	if pod != nil {
+		_, overridden = pod.Annotations[defaultNetAnnot]
+	}
+	if overridden {
+		// The pod override replaces this delegate. An empty map prevents it
+		// from discovering or consuming devices needed by the active networks.
+		clusterResourceMap = map[string]*types.ResourceInfo{}
+	}
+	delegate, clusterResourceMap, err := getNetDelegate(kubeClient, pod, conf.ClusterNetwork, conf.ConfDir, conf.MultusNamespace, clusterResourceMap)
+	if !overridden {
+		resourceMap = clusterResourceMap
+	}
 
 	if err != nil {
 		return resourceMap, logging.Errorf("GetDefaultNetworks: failed to get clusterNetwork %s in namespace %s", conf.ClusterNetwork, conf.MultusNamespace)
@@ -693,7 +714,7 @@ func GetDefaultNetworks(pod *v1.Pod, conf *types.NetConf, kubeClient *ClientInfo
 	// Pod in kube-system namespace does not have default network for now.
 	if pod != nil && !types.CheckSystemNamespaces(pod.ObjectMeta.Namespace, conf.SystemNamespaces) {
 		for _, netname := range conf.DefaultNetworks {
-			delegate, resourceMap, err := getNetDelegate(kubeClient, pod, netname, conf.ConfDir, conf.MultusNamespace, resourceMap)
+			delegate, resourceMap, err = getNetDelegate(kubeClient, pod, netname, conf.ConfDir, conf.MultusNamespace, resourceMap)
 			if err != nil {
 				return resourceMap, err
 			}
@@ -708,33 +729,34 @@ func GetDefaultNetworks(pod *v1.Pod, conf *types.NetConf, kubeClient *ClientInfo
 	return resourceMap, nil
 }
 
-// tryLoadK8sPodDefaultNetwork get pod default network from annotations
-func tryLoadK8sPodDefaultNetwork(kubeClient *ClientInfo, pod *v1.Pod, conf *types.NetConf) (*types.DelegateNetConf, error) {
+// tryLoadK8sPodDefaultNetwork loads the pod default network from its annotation
+// and preserves device allocations so secondary networks cannot reuse the same devices.
+func tryLoadK8sPodDefaultNetwork(kubeClient *ClientInfo, pod *v1.Pod, conf *types.NetConf, resourceMap map[string]*types.ResourceInfo) (*types.DelegateNetConf, map[string]*types.ResourceInfo, error) {
 	var netAnnot string
-	logging.Debugf("tryLoadK8sPodDefaultNetwork: %v, %v, %v", kubeClient, pod, conf)
+	logging.Debugf("tryLoadK8sPodDefaultNetwork: %v, %v, %v, %v", kubeClient, pod, conf, resourceMap)
 
 	netAnnot, ok := pod.Annotations[defaultNetAnnot]
 	if !ok {
 		logging.Debugf("tryLoadK8sPodDefaultNetwork: Pod default network annotation is not defined")
-		return nil, nil
+		return nil, resourceMap, nil
 	}
 
 	// The CRD object of default network should only be defined in multusNamespace
 	networks, err := parsePodNetworkAnnotation(netAnnot, conf.MultusNamespace)
 	if err != nil {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed to parse CRD object: %v", err)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed to parse CRD object: %v", err)
 	}
 	if len(networks) > 1 {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: more than one default network is specified: %s", netAnnot)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: more than one default network is specified: %s", netAnnot)
 	}
 
-	delegate, _, err := getKubernetesDelegate(kubeClient, networks[0], conf.ConfDir, pod, nil)
+	delegate, resourceMap, err := getKubernetesDelegate(kubeClient, networks[0], conf.ConfDir, pod, resourceMap)
 	if err != nil {
-		return nil, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed getting the delegate: %v", err)
+		return nil, resourceMap, logging.Errorf("tryLoadK8sPodDefaultNetwork: failed getting the delegate: %v", err)
 	}
 	delegate.MasterPlugin = true
 
-	return delegate, nil
+	return delegate, resourceMap, nil
 }
 
 // ConfigSourceAnnotationKey specifies kubernetes annotation, defined in k8s.io/kubernetes/pkg/kubelet/types
