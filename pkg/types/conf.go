@@ -476,7 +476,9 @@ func delegateRuntimeConfig(containerID string, delegate *DelegateNetConf, rc *Ru
 
 	if delegate != nil {
 		delegateRc = mergeCNIRuntimeConfig(rc, delegate)
-		if delegateRc.DeviceID != "" {
+		// mergeCNIRuntimeConfig skips delegate device IDs when MasterPlugin is set.
+		// Use the default network's device ID only to fill in a missing path.
+		if delegateRc.DeviceID != "" || (delegate.DeviceID != "" && delegateRc.CNIDeviceInfoFile == "") {
 			if delegateRc.CNIDeviceInfoFile != "" {
 				logging.Debugf("Warning: Existing value of CNIDeviceInfoFile will be overwritten %s", delegateRc.CNIDeviceInfoFile)
 			}
