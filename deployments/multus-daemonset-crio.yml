@@ -60,19 +60,21 @@ metadata:
 rules:
   - apiGroups: ["k8s.cni.cncf.io"]
     resources:
-      - '*'
+      - network-attachment-definitions
     verbs:
-      - '*'
+      - get
   - apiGroups:
       - ""
     resources:
       - pods
-      - pods/status
     verbs:
       - get
-      - list
+  - apiGroups:
+      - ""
+    resources:
+      - pods/status
+    verbs:
       - update
-      - watch
   - apiGroups:
       - "resource.k8s.io"
     resources:
