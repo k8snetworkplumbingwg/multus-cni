@@ -21,8 +21,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
@@ -154,6 +156,45 @@ func main() {
 	logging.Verbosef("multus daemon is exited")
 }
 
+// Check both ends of the TCP connection, independent of HTTP headers.
+func isLoopbackConnection(r *http.Request) bool {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if local == nil || !local.IP.IsLoopback() {
+		return false
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	return err == nil && peer.Addr().IsLoopback()
+}
+
+func newMetricsServer(port int, enablePprof bool) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	if enablePprof {
+		profiles := http.NewServeMux()
+		profiles.HandleFunc("/debug/pprof/", pprof.Index)
+		profiles.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		profiles.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		profiles.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		profiles.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		serveProfile := func(w http.ResponseWriter, r *http.Request) {
+			if !isLoopbackConnection(r) {
+				http.NotFound(w, r)
+				return
+			}
+			profiles.ServeHTTP(w, r)
+		}
+		// Check access before the inner mux redirects the bare path.
+		mux.HandleFunc("/debug/pprof", serveProfile)
+		mux.HandleFunc("/debug/pprof/", serveProfile)
+		logging.Verbosef("pprof enabled for loopback connections on metrics port %d", port)
+	}
+	return &http.Server{
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+}
+
 func startMultusDaemon(ctx context.Context, daemonConfig *srv.ControllerNetConf, ignoreReadinessIndicator bool, isInGracefulShutdownMode func() bool) error {
 	if euid := os.Geteuid(); euid != 0 {
 		return fmt.Errorf("failed to run multus-daemon with root, now running in uid: %d", euid)
@@ -169,21 +210,8 @@ func startMultusDaemon(ctx context.Context, daemonConfig *srv.ControllerNetConf,
 	}
 
 	if daemonConfig.MetricsPort != nil {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.Handler())
-		if daemonConfig.EnablePprof != nil && *daemonConfig.EnablePprof {
-			mux.HandleFunc("/debug/pprof/", pprof.Index)
-			mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-			mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-			mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-			mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-			logging.Verbosef("pprof endpoints enabled on metrics port %d", *daemonConfig.MetricsPort)
-		}
-		metricsSrv := &http.Server{
-			Addr:              fmt.Sprintf(":%d", *daemonConfig.MetricsPort),
-			Handler:           mux,
-			ReadHeaderTimeout: 10 * time.Second,
-		}
+		enablePprof := daemonConfig.EnablePprof != nil && *daemonConfig.EnablePprof
+		metricsSrv := newMetricsServer(*daemonConfig.MetricsPort, enablePprof)
 		logging.Debugf("metrics port: %d", *daemonConfig.MetricsPort)
 		go utilwait.UntilWithContext(ctx, func(_ context.Context) {
 			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
