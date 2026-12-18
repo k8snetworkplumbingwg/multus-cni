@@ -47,10 +47,13 @@ func TestMetricsServerAccess(t *testing.T) {
 		{"IPv6 scrape", disabled, "2001:db8::1", "[2001:db8::2]:1234", "/metrics", http.StatusOK},
 		{"IPv4 loopback", enabled, "127.0.0.1", "127.0.0.1:1234", "/debug/pprof/", http.StatusOK},
 		{"IPv6 loopback", enabled, "::1", "[::1]:1234", "/debug/pprof/cmdline", http.StatusOK},
+		{"loopback bare path", enabled, "::1", "[::1]:1234", "/debug/pprof", http.StatusTemporaryRedirect},
 		{"disabled", disabled, "::1", "[::1]:1234", "/debug/pprof/", http.StatusNotFound},
+		{"disabled bare path", disabled, "::1", "[::1]:1234", "/debug/pprof", http.StatusNotFound},
 		{"node IP", enabled, "192.0.2.1", "127.0.0.1:1234", "/debug/pprof/", http.StatusNotFound},
 		{"remote peer", enabled, "::1", "[2001:db8::2]:1234", "/debug/pprof/heap", http.StatusNotFound},
 		{"remote IPv4", enabled, "192.0.2.1", "192.0.2.2:1234", "/debug/pprof/cmdline", http.StatusNotFound},
+		{"remote IPv4 bare path", enabled, "192.0.2.1", "192.0.2.2:1234", "/debug/pprof", http.StatusNotFound},
 		{"remote IPv6", enabled, "2001:db8::1", "[2001:db8::2]:1234", "/debug/pprof/symbol", http.StatusNotFound},
 		{"invalid peer", enabled, "::1", "invalid", "/debug/pprof/", http.StatusNotFound},
 		{"missing local address", enabled, "", "127.0.0.1:1234", "/debug/pprof/", http.StatusNotFound},
@@ -68,6 +71,9 @@ func TestMetricsServerAccess(t *testing.T) {
 			tc.server.Handler.ServeHTTP(rec, req)
 			if rec.Code != tc.want {
 				t.Errorf("%s returned HTTP %d, want %d", tc.path, rec.Code, tc.want)
+			}
+			if tc.want == http.StatusTemporaryRedirect && rec.Header().Get("Location") != "/debug/pprof/" {
+				t.Errorf("redirected to %q, want /debug/pprof/", rec.Header().Get("Location"))
 			}
 		})
 	}

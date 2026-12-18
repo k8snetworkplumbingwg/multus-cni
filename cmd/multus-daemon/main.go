@@ -176,13 +176,16 @@ func newMetricsServer(port int, enablePprof bool) *http.Server {
 		profiles.HandleFunc("/debug/pprof/profile", pprof.Profile)
 		profiles.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		profiles.HandleFunc("/debug/pprof/trace", pprof.Trace)
-		mux.HandleFunc("/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		serveProfile := func(w http.ResponseWriter, r *http.Request) {
 			if !isLoopbackConnection(r) {
 				http.NotFound(w, r)
 				return
 			}
 			profiles.ServeHTTP(w, r)
-		})
+		}
+		// Check access before the inner mux redirects the bare path.
+		mux.HandleFunc("/debug/pprof", serveProfile)
+		mux.HandleFunc("/debug/pprof/", serveProfile)
 		logging.Verbosef("pprof enabled for loopback connections on metrics port %d", port)
 	}
 	return &http.Server{
