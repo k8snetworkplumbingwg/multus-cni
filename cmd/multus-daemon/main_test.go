@@ -15,12 +15,63 @@
 package main
 
 import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	srv "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/server"
 )
+
+func TestMetricsServerAccess(t *testing.T) {
+	enabled := newMetricsServer(6061, true)
+	disabled := newMetricsServer(6061, false)
+	for _, server := range []*http.Server{enabled, disabled} {
+		if server.Addr != ":6061" {
+			t.Fatalf("metrics must remain reachable on node addresses, got %q", server.Addr)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		server *http.Server
+		local  string
+		peer   string
+		path   string
+		want   int
+	}{
+		{"IPv4 scrape", enabled, "192.0.2.1", "192.0.2.2:1234", "/metrics", http.StatusOK},
+		{"IPv6 scrape", disabled, "2001:db8::1", "[2001:db8::2]:1234", "/metrics", http.StatusOK},
+		{"IPv4 loopback", enabled, "127.0.0.1", "127.0.0.1:1234", "/debug/pprof/", http.StatusOK},
+		{"IPv6 loopback", enabled, "::1", "[::1]:1234", "/debug/pprof/cmdline", http.StatusOK},
+		{"disabled", disabled, "::1", "[::1]:1234", "/debug/pprof/", http.StatusNotFound},
+		{"node IP", enabled, "192.0.2.1", "127.0.0.1:1234", "/debug/pprof/", http.StatusNotFound},
+		{"remote peer", enabled, "::1", "[2001:db8::2]:1234", "/debug/pprof/heap", http.StatusNotFound},
+		{"remote IPv4", enabled, "192.0.2.1", "192.0.2.2:1234", "/debug/pprof/cmdline", http.StatusNotFound},
+		{"remote IPv6", enabled, "2001:db8::1", "[2001:db8::2]:1234", "/debug/pprof/symbol", http.StatusNotFound},
+		{"invalid peer", enabled, "::1", "invalid", "/debug/pprof/", http.StatusNotFound},
+		{"missing local address", enabled, "", "127.0.0.1:1234", "/debug/pprof/", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.local != "" {
+				addr := &net.TCPAddr{IP: net.ParseIP(tc.local), Port: 6061}
+				req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, addr))
+			}
+			req.RemoteAddr = tc.peer
+			req.Host = "localhost:6061"
+			req.Header.Set("X-Forwarded-For", "127.0.0.1")
+			rec := httptest.NewRecorder()
+			tc.server.Handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Errorf("%s returned HTTP %d, want %d", tc.path, rec.Code, tc.want)
+			}
+		})
+	}
+}
 
 func TestCNIServerConfigReadsValidatedAbsolutePath(t *testing.T) {
 	tmpDir := t.TempDir()
