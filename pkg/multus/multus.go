@@ -463,6 +463,17 @@ func conflistStatus(rt *libcni.RuntimeConf, rawnetconflist []byte, multusNetconf
 	return err
 }
 
+// appendDelegateAddressArgs preserves the legacy CNI_ARGS used by plugins
+// that do not advertise IP and MAC capabilities.
+func appendDelegateAddressArgs(rt *libcni.RuntimeConf, delegate *types.DelegateNetConf) {
+	if delegate.MacRequest != "" {
+		rt.Args = append(rt.Args, [2]string{"MAC", delegate.MacRequest})
+	}
+	if delegate.IPRequest != nil {
+		rt.Args = append(rt.Args, [2]string{"IP", strings.Join(delegate.IPRequest, ",")})
+	}
+}
+
 // DelegateAdd ...
 func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, delegate *types.DelegateNetConf, rt *libcni.RuntimeConf, multusNetconf *types.NetConf) (cnitypes.Result, error) {
 	logging.Debugf("DelegateAdd: %v, %v, %v", exec, delegate, rt)
@@ -481,7 +492,6 @@ func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, dele
 			}
 
 			logging.Debugf("DelegateAdd: set MAC address %q to %q", delegate.MacRequest, rt.IfName)
-			rt.Args = append(rt.Args, [2]string{"MAC", delegate.MacRequest})
 		}
 
 		if delegate.IPRequest != nil {
@@ -497,10 +507,9 @@ func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, dele
 				}
 			}
 
-			ips := strings.Join(delegate.IPRequest, ",")
-			logging.Debugf("DelegateAdd: set IP address %q to %q", ips, rt.IfName)
-			rt.Args = append(rt.Args, [2]string{"IP", ips})
+			logging.Debugf("DelegateAdd: set IP address %q to %q", delegate.IPRequest, rt.IfName)
 		}
+		appendDelegateAddressArgs(rt, delegate)
 	}
 
 	var result cnitypes.Result
@@ -1069,6 +1078,9 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 		ifName := getIfname(delegate, args.IfName, idx)
 
 		rt, _ := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, in.RuntimeConfig, delegate)
+		// libcni replaces these arguments with ADD's saved CNI_ARGS when
+		// available. Older result-only caches leave them up to Multus.
+		appendDelegateAddressArgs(rt, delegate)
 		err = DelegateCheck(exec, delegate, rt, in)
 		if err != nil {
 			// ADD may append networks or replace the primary via a pod

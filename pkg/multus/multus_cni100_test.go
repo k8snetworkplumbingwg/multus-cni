@@ -694,6 +694,28 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		By("passing the same CNI_ARGS and runtime config to CHECK as to ADD")
 		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
 		Expect(fExec.chkIndex).To(Equal(len(fExec.plugins)))
+
+		// Bandwidth and port mappings need the libcni cache, but the delegate
+		// still has the requested addresses for CNI_ARGS.
+		if capabilities {
+			fExec.plugins["net1"].expectedConf = `{
+				"name":"net1","type":"mynet","cniVersion":"1.0.0",
+				"capabilities":{"mac":true,"ips":true,"bandwidth":true,"portMappings":true},
+				"runtimeConfig":{"ips":["10.0.0.1"],"mac":"c2:11:22:33:44:66"}
+			}`
+		}
+		path := filepath.Join(tmpDir, "results", "net1-"+args.ContainerID+"-net1")
+		Expect(path).To(BeAnExistingFile())
+
+		By("replaying MAC and IP when libcni has only a result")
+		Expect(os.WriteFile(path, []byte(`{"cniVersion":"1.0.0"}`), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(2 * len(fExec.plugins)))
+
+		By("replaying MAC and IP without the libcni cache")
+		Expect(os.Remove(path)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(3 * len(fExec.plugins)))
 	},
 		Entry("for a single plugin", false, true),
 		Entry("for a single plugin without capabilities", false, false),
