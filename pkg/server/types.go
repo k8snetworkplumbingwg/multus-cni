@@ -38,6 +38,12 @@ const (
 	DefaultMultusRunDir = "/run/multus/"
 	// DefaultCertDuration specifies default duration for certs in per-node-certs config
 	DefaultCertDuration = 10 * time.Minute
+	// DefaultNRISocketPath is the default NRI runtime socket path
+	DefaultNRISocketPath = "/var/run/nri/nri.sock"
+	// DefaultNRIPluginName is the default NRI plugin name registered by multus-daemon
+	DefaultNRIPluginName = "multus"
+	// DefaultNRIPluginIdx is the default NRI plugin index registered by multus-daemon
+	DefaultNRIPluginIdx = "10"
 )
 
 // Metrics represents server's metrics.
@@ -70,6 +76,15 @@ type PerNodeCertificate struct {
 	CertDuration        string `json:"certDuration,omitempty"`
 }
 
+// NRIConfig configures the optional NRI plugin integration for attaching
+// secondary networks to network-isolated pods (KEP-6313).
+type NRIConfig struct {
+	Enabled    bool   `json:"enabled,omitempty"`
+	SocketPath string `json:"socketPath,omitempty"`
+	PluginName string `json:"pluginName,omitempty"`
+	PluginIdx  string `json:"pluginIdx,omitempty"`
+}
+
 // ControllerNetConf for the controller cni configuration
 type ControllerNetConf struct {
 	ChrootDir          string              `json:"chrootDir,omitempty"`
@@ -78,6 +93,7 @@ type ControllerNetConf struct {
 	LogToStderr        bool                `json:"logToStderr,omitempty"`
 	PerNodeCertificate *PerNodeCertificate `json:"perNodeCertificate,omitempty"`
 	ConnectionLimit    *int                `json:"connectionLimit,omitempty"`
+	NRI                *NRIConfig          `json:"nri,omitempty"`
 
 	MetricsPort *int  `json:"metricsPort,omitempty"`
 	EnablePprof *bool `json:"enablePprof,omitempty"`
