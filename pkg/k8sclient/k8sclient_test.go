@@ -36,8 +36,10 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	resourcev1api "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -110,6 +112,38 @@ var _ = Describe("k8sclient operations", func() {
 		err := os.RemoveAll(tmpDir)
 		Expect(err).NotTo(HaveOccurred())
 	})
+
+	DescribeTable("reads Pods directly from the API independently of the informer", func(podExistsInAPI bool) {
+		cachedPod := testutils.NewFakePod(fakePodName, "old-network", "")
+		livePod := testutils.NewFakePod(fakePodName, "new-network", "")
+		clientInfo := NewFakeClientInfo()
+		if podExistsInAPI {
+			_, err := clientInfo.AddPod(livePod)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &v1.Pod{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		Expect(informer.GetStore().Add(cachedPod)).To(Succeed())
+		clientInfo.PodInformer = informer
+
+		pod, err := clientInfo.GetPodContext(context.Background(), cachedPod.Namespace, cachedPod.Name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod).To(BeIdenticalTo(cachedPod))
+
+		pod, err = clientInfo.GetPodAPILiveQuery(context.Background(), cachedPod.Namespace, cachedPod.Name)
+		if podExistsInAPI {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pod).To(Equal(livePod))
+		} else {
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}
+		Expect(clientInfo.PodInformer).To(BeIdenticalTo(informer))
+		pod, err = clientInfo.GetPodContext(context.Background(), cachedPod.Namespace, cachedPod.Name)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pod.Annotations).To(Equal(testutils.NewFakePod(fakePodName, "old-network", "").Annotations))
+	},
+		Entry("returns fresh annotations even when the informer is stale", true),
+		Entry("propagates API errors without falling back to a cached Pod", false),
+	)
 
 	It("retrieves delegates from kubernetes using simple format annotation", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "net1,net2", "")

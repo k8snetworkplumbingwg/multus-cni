@@ -683,6 +683,22 @@ func isCriticalRequestRetriable(err error) bool {
 	return false
 }
 
+// getLivePod reads the Pod once from the API server, bounded by timeout.
+// A missing Pod maps to errPodNotFound, the known condition for rapidly deleted pods.
+func getLivePod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, podNamespace, podName, stage string, timeout time.Duration) (*v1.Pod, error) {
+	ctx, cancel := context.WithTimeout(context.TODO(), timeout)
+	defer cancel()
+	pod, err := kubeClient.GetPodAPILiveQuery(ctx, podNamespace, podName)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			logging.Verbosef("Warning: On %s, [%s/%s] pod not found during CNI ADD (pod may have already been deleted): %v", stage, podNamespace, podName, err)
+			return nil, errPodNotFound
+		}
+		return nil, cmdErr(k8sArgs, "error getting pod from Kube API (on %s): %v", stage, err)
+	}
+	return pod, nil
+}
+
 // GetPod retrieves Kubernetes Pod object from given namespace/name in k8sArgs (i.e. cni args)
 // GetPod also get pod UID, but it is not used to retrieve, but it is used for double check
 func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1.Pod, error) {
@@ -739,16 +755,26 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 		// Try one more time to get the pod directly from the apiserver;
 		// TODO: figure out why static pods don't show up via the informer
 		// and always hit this case.
-		ctx, cancel := context.WithTimeout(context.TODO(), pollDuration)
-		defer cancel()
-		pod, err = kubeClient.GetPodAPILiveQuery(ctx, podNamespace, podName)
+		pod, err = getLivePod(kubeClient, k8sArgs, podNamespace, podName, "live query retry", pollDuration)
 		if err != nil {
-			if errors.IsNotFound(err) {
-				logging.Verbosef("Warning: On live query retry, [%s/%s] pod not found during CNI ADD (pod may have already been deleted): %v", podNamespace, podName, err)
-				return nil, errPodNotFound
-			}
-			return nil, cmdErr(k8sArgs, "error waiting for pod: %v", err)
+			return nil, err
 		}
+	}
+
+	// Pods with resource claims (in the spec, or a DRA-backed extended-resource
+	// claim recorded in the status) are the only ones that can receive a
+	// mid-flight patch of their network selections: DRA NodePrepareResources
+	// runs after the pod informer cached the pod and before the sandbox ADD.
+	// Read those pods live so ADD observes the patched selection; other pods
+	// are never patched after the informer has cached them.
+	if !isDel && kubeClient.PodInformer != nil &&
+		(len(pod.Spec.ResourceClaims) > 0 || pod.Status.ExtendedResourceClaimStatus != nil) {
+		logging.Debugf("Refreshing Pod [%s/%s] from API for ADD network selections", podNamespace, podName)
+		refreshedPod, refreshErr := getLivePod(kubeClient, k8sArgs, podNamespace, podName, "network selection refresh", shortPollTimeout)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		pod = refreshedPod
 	}
 
 	// In case of static pod, UID through kube api is different because of mirror pod, hence it is expected.
