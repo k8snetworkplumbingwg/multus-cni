@@ -265,7 +265,11 @@ func deleteDefaultGWResult020(result map[string]interface{}, ipv4, ipv6 bool) (m
 				if err != nil {
 					return nil, err
 				}
-				ip4["routes"] = routes
+				if len(routes) == 0 {
+					delete(ip4, "routes")
+				} else {
+					ip4["routes"] = routes
+				}
 			}
 		}
 	}
@@ -289,7 +293,11 @@ func deleteDefaultGWResult020(result map[string]interface{}, ipv4, ipv6 bool) (m
 				if err != nil {
 					return nil, err
 				}
-				ip6["routes"] = routes
+				if len(routes) == 0 {
+					delete(ip6, "routes")
+				} else {
+					ip6["routes"] = routes
+				}
 			}
 		}
 	}
