@@ -208,13 +208,13 @@ spec:
         securityContext:
           privileged: true
         terminationMessagePolicy: FallbackToLogsOnError
-        readinessProbe:
+        startupProbe:
           exec:
             command:
             - /thin_entrypoint
             - --check-ready
-          initialDelaySeconds: 5
-          periodSeconds: 5
+          periodSeconds: 2
+          failureThreshold: 10
           successThreshold: 1
           timeoutSeconds: 5
         volumeMounts:

@@ -62,13 +62,14 @@ type Options struct {
 	ForceCNIVersion          bool
 	SkipTLSVerify            bool
 	SkipMultusConfWatch      bool
-	ReadyFile                string
+	EnableReadyFile          bool
 	CheckReady               bool
 }
 
 const (
 	serviceAccountTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	serviceAccountCAFile    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	readyFilePath           = "/tmp/multus-ready"
 )
 
 func (o *Options) addFlags() {
@@ -99,7 +100,7 @@ func (o *Options) addFlags() {
 	fs.StringVar(&o.AdditionalBinDir, "additional-bin-dir", "", "adds binDir option to configuration (used only with --multus-conf-file=auto)")
 	fs.BoolVar(&o.SkipTLSVerify, "skip-tls-verify", false, "skip TLS verify")
 	fs.BoolVar(&o.ForceCNIVersion, "force-cni-version", false, "force cni version to '--cni-version' (only for e2e-kind testing)")
-	fs.StringVar(&o.ReadyFile, "ready-file", "/tmp/multus-ready", "path to readiness marker file written after initial sync")
+	fs.BoolVar(&o.EnableReadyFile, "enable-ready-file", true, "write readiness marker file after initial sync")
 	fs.BoolVar(&o.CheckReady, "check-ready", false, "check readiness marker file and exit 0 if ready")
 	fs.MarkHidden("force-cni-version")
 	fs.MarkHidden("skip-tls-verify")
@@ -575,11 +576,18 @@ func main() {
 	}
 
 	if opt.CheckReady {
-		if _, err := os.Stat(opt.ReadyFile); err != nil {
+		if _, err := os.Stat(readyFilePath); err != nil {
 			fmt.Fprintf(os.Stderr, "not ready: %v\n", err)
 			os.Exit(1)
 		}
 		os.Exit(0)
+	}
+
+	if opt.EnableReadyFile {
+		if err := os.Remove(readyFilePath); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "failed to remove stale ready file %s: %v\n", readyFilePath, err)
+			return
+		}
 	}
 
 	err := opt.verifyFileExists()
@@ -634,12 +642,12 @@ func main() {
 		defer cleanupMultusConf(&opt)
 	}
 
-	if opt.ReadyFile != "" {
-		if err := os.WriteFile(opt.ReadyFile, []byte("ready\n"), 0644); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to write ready file %s: %v\n", opt.ReadyFile, err)
+	if opt.EnableReadyFile {
+		if err := os.WriteFile(readyFilePath, []byte("ready\n"), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to write ready file %s: %v\n", readyFilePath, err)
 			return
 		}
-		defer os.Remove(opt.ReadyFile)
+		defer os.Remove(readyFilePath)
 	}
 
 	watchChanges := (opt.CleanupConfigOnExit || opt.ForceConfigWatch) && opt.MultusConfFile == "auto" && !opt.SkipMultusConfWatch
