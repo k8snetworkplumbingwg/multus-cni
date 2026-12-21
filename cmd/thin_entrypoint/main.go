@@ -17,13 +17,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	b64 "encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -91,7 +94,7 @@ func (o *Options) addFlags() {
 	fs.BoolVar(&o.OverrideNetworkName, "override-network-name", false, "override network name from master cni file (used only with --multus-conf-file=auto)")
 	fs.BoolVar(&o.CleanupConfigOnExit, "cleanup-config-on-exit", false, "cleanup config file on exit")
 	fs.BoolVar(&o.ForceConfigWatch, "force-config-watch", false, "watch for config changes even when --cleanup-config-on-exit is false (used only with --multus-conf-file=auto)")
-	fs.BoolVar(&o.SkipMultusConfWatch, "skip-config-watch", false, "dont watch for config (master cni and kubeconfig) changes (used only with --multus-conf-file=auto)")
+	fs.BoolVar(&o.SkipMultusConfWatch, "skip-config-watch", false, "do not watch for primary CNI config changes (used only with --multus-conf-file=auto)")
 	fs.BoolVar(&o.RenameConfFile, "rename-conf-file", false, "rename master config file to invalidate (used only with --multus-conf-file=auto)")
 	fs.StringVar(&o.ReadinessIndicatorFile, "readiness-indicator-file", "", "readiness indicator file (used only with --multus-conf-file=auto)")
 	fs.StringVar(&o.AdditionalBinDir, "additional-bin-dir", "", "adds binDir option to configuration (used only with --multus-conf-file=auto)")
@@ -147,12 +150,9 @@ current-context: multus-context
 `
 
 func getFileAndHash(filepath string) ([]byte, []byte, error) {
-	if _, err := os.Stat(filepath); err != nil {
-		return nil, nil, fmt.Errorf("file %s not found: %v", filepath, err)
-	}
 	content, err := os.ReadFile(filepath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cannot read %s file: %v", filepath, err)
+		return nil, nil, fmt.Errorf("cannot read %s file: %w", filepath, err)
 	}
 
 	hash := sha256.New()
@@ -160,14 +160,21 @@ func getFileAndHash(filepath string) ([]byte, []byte, error) {
 	return content, hash.Sum(nil), nil
 }
 
-func (o *Options) createKubeConfig(prevCAHash, prevSATokenHash []byte) ([]byte, []byte, error) {
-	caFileByte, caHash, err := getFileAndHash(serviceAccountCAFile)
+func (o *Options) createKubeConfig(caFile, tokenFile string, prevCAHash, prevSATokenHash []byte) ([]byte, []byte, error) {
+	caFileByte, caHash, err := getFileAndHash(caFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	saTokenByte, saTokenHash, err := getFileAndHash(serviceAccountTokenFile)
+	saTokenByte, saTokenHash, err := getFileAndHash(tokenFile)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if len(bytes.TrimSpace(saTokenByte)) == 0 {
+		return nil, nil, fmt.Errorf("service account token file %q is empty", tokenFile)
+	}
+	if !o.SkipTLSVerify && len(bytes.TrimSpace(caFileByte)) == 0 {
+		return nil, nil, fmt.Errorf("service account CA file %q is empty", caFile)
 	}
 
 	caUnchanged := prevCAHash != nil && bytes.Equal(prevCAHash, caHash)
@@ -217,12 +224,13 @@ func (o *Options) createKubeConfig(prevCAHash, prevSATokenHash []byte) ([]byte, 
 	}
 
 	// create kubeconfig by template and replace it by atomic
-	tempKubeConfigFile := fmt.Sprintf("%s/multus.d/multus.kubeconfig.new", o.CNIConfDir)
 	multusKubeConfig := fmt.Sprintf("%s/multus.d/multus.kubeconfig", o.CNIConfDir)
-	fp, err := os.OpenFile(tempKubeConfigFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	fp, err := os.CreateTemp(filepath.Dir(multusKubeConfig), ".multus.kubeconfig-")
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot create kubeconfig temp file: %v", err)
 	}
+	defer os.Remove(fp.Name())
+	defer fp.Close()
 
 	templateKubeconfig, err := template.New("kubeconfig").Parse(kubeConfigTemplate)
 	if err != nil {
@@ -240,17 +248,15 @@ func (o *Options) createKubeConfig(prevCAHash, prevSATokenHash []byte) ([]byte, 
 	}
 
 	if err := fp.Sync(); err != nil {
-		os.Remove(fp.Name())
 		return nil, nil, fmt.Errorf("cannot flush kubeconfig temp file: %v", err)
 	}
 	if err := fp.Close(); err != nil {
-		os.Remove(fp.Name())
 		return nil, nil, fmt.Errorf("cannot close kubeconfig temp file: %v", err)
 	}
 
 	// replace file with tempfile
-	if err := os.Rename(tempKubeConfigFile, multusKubeConfig); err != nil {
-		return nil, nil, fmt.Errorf("cannot replace %q with temp file %q: %v", multusKubeConfig, tempKubeConfigFile, err)
+	if err := os.Rename(fp.Name(), multusKubeConfig); err != nil {
+		return nil, nil, fmt.Errorf("cannot replace %q with temp file %q: %v", multusKubeConfig, fp.Name(), err)
 	}
 
 	fmt.Printf("kubeconfig is created in %s\n", multusKubeConfig)
@@ -336,99 +342,116 @@ func (o *Options) getMasterConfigPath() (string, error) {
 	}
 
 	// No config file found
-	return "", fmt.Errorf("cannot find valid master CNI config in %q", o.MultusAutoconfigDir)
+	return "", fmt.Errorf("cannot find valid master CNI config in %q: %w", o.MultusAutoconfigDir, os.ErrNotExist)
 }
 
-func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, []byte, error) {
+type multusConfigState struct {
+	masterPath          string
+	masterHash          []byte
+	obsoletePath        string
+	renameMasterPending bool
+}
+
+func (s *multusConfigState) removeObsolete() {
+	if s.obsoletePath == "" {
+		return
+	}
+	if err := os.Remove(s.obsoletePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "Multus config published, but cannot remove obsolete config %q: %v\n", s.obsoletePath, err)
+		return
+	}
+	s.obsoletePath = ""
+}
+
+func (s *multusConfigState) renameMaster() error {
+	if !s.renameMasterPending {
+		return nil
+	}
+	renamed := s.masterPath + ".old"
+	if err := os.Rename(s.masterPath, renamed); err != nil {
+		return fmt.Errorf("Multus config published, but cannot move original master file to %q: %w", renamed, err)
+	}
+	s.renameMasterPending = false
+	fmt.Printf("Original master file moved to %q\n", renamed)
+	return nil
+}
+
+func (o Options) createMultusConfig(state *multusConfigState) error {
 	masterConfigPath, err := o.getMasterConfigPath()
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 
 	masterConfigBytes, masterConfigFileHash, err := getFileAndHash(masterConfigPath)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 
-	if prevMasterConfigFileHash != nil && bytes.Equal(prevMasterConfigFileHash, masterConfigFileHash) {
-		return masterConfigPath, masterConfigFileHash, nil
-	}
-
-	if prevMasterConfigFileHash != nil {
-		// don't log "recreating" on first function execution
-		fmt.Printf("master config changed - recreating multus config\n")
+	if bytes.Equal(state.masterHash, masterConfigFileHash) {
+		if state.masterPath != masterConfigPath {
+			state.renameMasterPending = o.RenameConfFile
+			state.masterPath = masterConfigPath
+		}
+		return state.renameMaster()
 	}
 
 	masterConfig := map[string]interface{}{}
 	if err = json.Unmarshal(masterConfigBytes, &masterConfig); err != nil {
-		return "", nil, fmt.Errorf("cannot read master CNI config json: %v", err)
+		return fmt.Errorf("cannot read master CNI config json: %v", err)
 	}
 
-	// check CNIVersion
-	masterCNIVersionElem, ok := masterConfig["cniVersion"]
-	if !ok {
-		return "", nil, fmt.Errorf("cannot get cniVersion in master CNI config file %q: %v", masterConfigPath, err)
+	masterCNIVersion, ok := masterConfig["cniVersion"].(string)
+	if !ok || masterCNIVersion == "" {
+		return fmt.Errorf("invalid or missing cniVersion in master CNI config file %q", masterConfigPath)
 	}
-
+	cniVersionConfig := masterCNIVersion
 	if o.ForceCNIVersion {
-		masterConfig["cniVersion"] = o.CNIVersion
-		fmt.Printf("force CNI version to %q\n", o.CNIVersion)
-	} else {
-		masterCNIVersion := masterCNIVersionElem.(string)
-		if o.CNIVersion != "" && masterCNIVersion != o.CNIVersion {
-			return "", nil, fmt.Errorf("Multus cni version is %q while master plugin cni version is %q", o.CNIVersion, masterCNIVersion)
-		}
-		o.CNIVersion = masterCNIVersion
+		cniVersionConfig = o.CNIVersion
+		masterConfig["cniVersion"] = cniVersionConfig
+		fmt.Printf("force CNI version to %q\n", cniVersionConfig)
+	} else if o.CNIVersion != "" && masterCNIVersion != o.CNIVersion {
+		return fmt.Errorf("Multus cni version is %q while master plugin cni version is %q", o.CNIVersion, masterCNIVersion)
 	}
-	cniVersionConfig := o.CNIVersion
+	if !slices.Contains(cniversion.All.SupportedVersions(), cniVersionConfig) {
+		return fmt.Errorf("unsupported CNI version %q in master CNI config file %q", cniVersionConfig, masterConfigPath)
+	}
 
-	// check OverrideNetworkName (if true, get master plugin name, otherwise 'multus-cni-network'
+	var pluginCapabilities []map[string]bool
+	if _, isList := masterConfig["plugins"]; isList {
+		list, err := libcni.NetworkConfFromBytes(masterConfigBytes)
+		if err != nil {
+			return fmt.Errorf("invalid master CNI config list %q: %w", masterConfigPath, err)
+		}
+		for _, plugin := range list.Plugins {
+			pluginCapabilities = append(pluginCapabilities, plugin.Network.Capabilities)
+		}
+	} else {
+		plugin, err := libcni.NetworkPluginConfFromBytes(masterConfigBytes)
+		if err != nil {
+			return fmt.Errorf("invalid master CNI config %q: %w", masterConfigPath, err)
+		}
+		pluginCapabilities = []map[string]bool{plugin.Network.Capabilities}
+	}
+	masterName, ok := masterConfig["name"].(string)
+	if !ok || masterName == "" {
+		return fmt.Errorf("invalid or missing name in master CNI config file %q", masterConfigPath)
+	}
 	masterPluginNetworkName := "multus-cni-network"
 	if o.OverrideNetworkName {
-		masterPluginNetworkElem, ok := masterConfig["name"]
-		if !ok {
-			return "", nil, fmt.Errorf("cannot get name in master CNI config file %q: %v", masterConfigPath, err)
-		}
-
-		masterPluginNetworkName = masterPluginNetworkElem.(string)
+		masterPluginNetworkName = masterName
 		fmt.Printf("master plugin name is overrided to %q\n", masterPluginNetworkName)
 	}
-
-	// check capabilities (from master conf, top and 'plugins')
 	masterCapabilities := map[string]bool{}
-	_, isMasterConfList := masterConfig["plugins"]
-
-	if isMasterConfList {
-		masterPluginsElem, ok := masterConfig["plugins"]
-		if !ok {
-			return "", nil, fmt.Errorf("cannot get 'plugins' field in master CNI config file %q: %v", masterConfigPath, err)
+	for _, capabilities := range pluginCapabilities {
+		for k, v := range capabilities {
+			masterCapabilities[k] = v
 		}
-		masterPlugins := masterPluginsElem.([]interface{})
-		for _, v := range masterPlugins {
-			pluginFields := v.(map[string]interface{})
-			capabilitiesElem, ok := pluginFields["capabilities"]
-			if ok {
-				capabilities := capabilitiesElem.(map[string]interface{})
-				for k, v := range capabilities {
-					masterCapabilities[k] = v.(bool)
-				}
-			}
-		}
-		fmt.Printf("master capabilities is get from conflist\n")
-	} else {
-		masterCapabilitiesElem, ok := masterConfig["capabilities"]
-		if ok {
-			for k, v := range masterCapabilitiesElem.(map[string]interface{}) {
-				masterCapabilities[k] = v.(bool)
-			}
-		}
-		fmt.Printf("master capabilities is get from conffile\n")
 	}
 	nestedCapabilitiesConf := ""
 	if len(masterCapabilities) != 0 {
 		capabilitiesByte, err := json.Marshal(masterCapabilities)
 		if err != nil {
-			return "", nil, fmt.Errorf("cannot get capabilities map: %v", err)
+			return fmt.Errorf("cannot get capabilities map: %v", err)
 		}
 		nestedCapabilitiesConf = fmt.Sprintf("\n        \"capabilities\": %s,", string(capabilitiesByte))
 	}
@@ -460,7 +483,7 @@ func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, [
 	case "":
 		// no logLevel config, skipped
 	default:
-		return "", nil, fmt.Errorf("Log levels should be one of: debug/verbose/error/panic, did not understand: %q", o.MultusLogLevel)
+		return fmt.Errorf("Log levels should be one of: debug/verbose/error/panic, did not understand: %q", o.MultusLogLevel)
 	}
 
 	// check MultusLogFile
@@ -490,28 +513,23 @@ func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, [
 	// fill .MasterPluginJSON
 	masterPluginByte, err := json.Marshal(masterConfig)
 	if err != nil {
-		return "", nil, fmt.Errorf("cannot encode master CNI config: %v", err)
-	}
-
-	// generate multus config
-	tempFileName := fmt.Sprintf("%s/00-multus.conf.new", o.CNIConfDir)
-	fp, err := os.OpenFile(tempFileName, os.O_WRONLY|os.O_CREATE, 0600)
-	if err != nil {
-		return "", nil, fmt.Errorf("cannot create multus cni temp file: %v", err)
+		return fmt.Errorf("cannot encode master CNI config: %v", err)
 	}
 
 	// use conflist template if cniVersionConfig >= "1.0.0"
-	multusConfFilePath := fmt.Sprintf("%s/00-multus.conf", o.CNIConfDir)
+	multusConfFilePath := filepath.Join(o.CNIConfDir, "00-multus.conf")
+	oldMultusConfFilePath := filepath.Join(o.CNIConfDir, "00-multus.conflist")
 	templateMultusConfig, err := template.New("multusCNIConfig").Parse(multusConfTemplate)
 	if err != nil {
-		return "", nil, fmt.Errorf("template parse error: %v", err)
+		return fmt.Errorf("template parse error: %v", err)
 	}
 
-	if gt, err := cniversion.GreaterThanOrEqualTo(o.CNIVersion, "1.0.0"); err == nil && gt {
-		multusConfFilePath = fmt.Sprintf("%s/00-multus.conflist", o.CNIConfDir)
+	if gt, _ := cniversion.GreaterThanOrEqualTo(cniVersionConfig, "1.0.0"); gt {
+		multusConfFilePath = filepath.Join(o.CNIConfDir, "00-multus.conflist")
+		oldMultusConfFilePath = filepath.Join(o.CNIConfDir, "00-multus.conf")
 		templateMultusConfig, err = template.New("multusCNIConfig").Parse(multusConflistTemplate)
 		if err != nil {
-			return "", nil, fmt.Errorf("template parse error: %v", err)
+			return fmt.Errorf("template parse error: %v", err)
 		}
 	}
 
@@ -530,33 +548,39 @@ func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, [
 		"MultusKubeConfigFileHost":     o.MultusKubeConfigFileHost, // be fixed?
 		"MasterPluginJSON":             string(masterPluginByte),
 	}
+
+	// generate multus config
+	fp, err := os.CreateTemp(o.CNIConfDir, ".00-multus-conf-")
+	if err != nil {
+		return fmt.Errorf("cannot create multus cni temp file: %v", err)
+	}
+	defer os.Remove(fp.Name())
+	defer fp.Close()
+
 	if err = templateMultusConfig.Execute(fp, templateData); err != nil {
-		return "", nil, fmt.Errorf("cannot create multus cni config: %v", err)
+		return fmt.Errorf("cannot create multus cni config: %v", err)
 	}
 
 	if err := fp.Sync(); err != nil {
-		os.Remove(tempFileName)
-		return "", nil, fmt.Errorf("cannot flush multus cni config: %v", err)
+		return fmt.Errorf("cannot flush multus cni config: %v", err)
 	}
 	if err := fp.Close(); err != nil {
-		os.Remove(tempFileName)
-		return "", nil, fmt.Errorf("cannot close multus cni config: %v", err)
+		return fmt.Errorf("cannot close multus cni config: %v", err)
 	}
 
-	if err := os.Rename(tempFileName, multusConfFilePath); err != nil {
-		return "", nil, fmt.Errorf("cannot replace %q with temp file %q: %v", multusConfFilePath, tempFileName, err)
+	if err := os.Rename(fp.Name(), multusConfFilePath); err != nil {
+		return fmt.Errorf("cannot replace %q with temp file %q: %v", multusConfFilePath, fp.Name(), err)
 	}
 
-	if o.RenameConfFile {
-		//masterConfigPath
-		renamedMasterConfigPath := fmt.Sprintf("%s.old", masterConfigPath)
-		if err := os.Rename(masterConfigPath, renamedMasterConfigPath); err != nil {
-			return "", nil, fmt.Errorf("cannot move original master file to %q", renamedMasterConfigPath)
-		}
-		fmt.Printf("Original master file moved to %q\n", renamedMasterConfigPath)
+	// The new file is visible; cleanup cannot undo publication.
+	if state.masterHash != nil {
+		fmt.Printf("master config changed - recreating multus config\n")
 	}
-
-	return masterConfigPath, masterConfigFileHash, nil
+	state.masterPath = masterConfigPath
+	state.masterHash = masterConfigFileHash
+	state.obsoletePath = oldMultusConfFilePath
+	state.renameMasterPending = o.RenameConfFile
+	return state.renameMaster()
 }
 
 func main() {
@@ -570,45 +594,44 @@ func main() {
 		os.Exit(1)
 	}
 
-	err := opt.verifyFileExists()
-	if err != nil {
+	opt.run(signals.SetupSignalHandler(), serviceAccountCAFile, serviceAccountTokenFile)
+}
+
+func (o *Options) run(ctx context.Context, caFile, tokenFile string) {
+	if err := o.verifyFileExists(); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return
 	}
 
 	// copy multus binary
-	if !opt.SkipMultusBinaryCopy {
+	if !o.SkipMultusBinaryCopy {
 		// Copy
-		if err = cmdutils.CopyFileAtomic(opt.MultusBinFile, opt.CNIBinDir, "_multus", "multus"); err != nil {
+		if err := cmdutils.CopyFileAtomic(o.MultusBinFile, o.CNIBinDir, "_multus", "multus"); err != nil {
 			fmt.Fprintf(os.Stderr, "failed at multus copy: %v\n", err)
 			return
 		}
 	}
 
-	var masterConfigHash, caHash, saTokenHash []byte
-	var masterConfigFilePath string
+	caHash, saTokenHash, err := o.createKubeConfig(caFile, tokenFile, nil, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create multus kubeconfig: %v\n", err)
+		return
+	}
+
+	var config multusConfigState
 	// copy user specified multus conf to CNI conf directory
-	if opt.MultusConfFile != "auto" {
-		caHash, saTokenHash, err = opt.createKubeConfig(nil, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create multus kubeconfig: %v\n", err)
-			return
-		}
-		confFileName := filepath.Base(opt.MultusConfFile)
+	if o.MultusConfFile != "auto" {
+		confFileName := filepath.Base(o.MultusConfFile)
 		tempConfFileName := fmt.Sprintf("%s.temp", confFileName)
-		if err = cmdutils.CopyFileAtomic(opt.MultusConfFile, opt.CNIConfDir, tempConfFileName, confFileName); err != nil {
+		if err = cmdutils.CopyFileAtomic(o.MultusConfFile, o.CNIConfDir, tempConfFileName, confFileName); err != nil {
 			fmt.Fprintf(os.Stderr, "failed at copy multus conf file: %v\n", err)
 			return
 		}
-		fmt.Printf("multus config file %s is copied.\n", opt.MultusConfFile)
+		fmt.Printf("multus config file %s is copied.\n", o.MultusConfFile)
 	} else { // auto generate multus config
-		caHash, saTokenHash, err = opt.createKubeConfig(nil, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create multus kubeconfig: %v\n", err)
-			return
-		}
 		fmt.Printf("kubeconfig file is created.\n")
-		masterConfigFilePath, masterConfigHash, err = opt.createMultusConfig(nil)
+		err := o.createMultusConfig(&config)
+		config.removeObsolete()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to create multus config: %v\n", err)
 			return
@@ -616,58 +639,33 @@ func main() {
 		fmt.Printf("multus config file is created.\n")
 	}
 
-	ctx := signals.SetupSignalHandler()
-
-	if opt.CleanupConfigOnExit {
-		defer cleanupMultusConf(&opt)
+	if o.CleanupConfigOnExit {
+		defer cleanupMultusConf(o)
 	}
 
-	watchChanges := (opt.CleanupConfigOnExit || opt.ForceConfigWatch) && opt.MultusConfFile == "auto" && !opt.SkipMultusConfWatch
-	if watchChanges {
-		fmt.Printf("Entering watch loop...\n")
-		masterConfigExists := true
-
-	outer:
-		for range time.Tick(1 * time.Second) {
-			select {
-			case <-ctx.Done():
-				// signal received break from loop
-				break outer
-			default:
-				// Check kubeconfig and update if different (i.e. service account updated)
-				caHash, saTokenHash, err = opt.createKubeConfig(caHash, saTokenHash)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "failed to update multus kubeconfig: %v\n", err)
-					return
-				}
-
-				// TODO: should we watch master CNI config (by fsnotify? https://github.com/fsnotify/fsnotify)
-				_, err = os.Stat(masterConfigFilePath)
-
-				// if masterConfigFilePath is no longer exists
-				if os.IsNotExist(err) {
-					if masterConfigExists {
-						fmt.Printf("Master plugin @ %q has been deleted. waiting for its restoration...\n", masterConfigFilePath)
+	watchChanges := (o.CleanupConfigOnExit || o.ForceConfigWatch) && o.MultusConfFile == "auto" && !o.SkipMultusConfWatch
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if nextCAHash, nextSATokenHash, err := o.createKubeConfig(caFile, tokenFile, caHash, saTokenHash); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to update multus kubeconfig: %v\n", err)
+			} else {
+				caHash, saTokenHash = nextCAHash, nextSATokenHash
+			}
+			if watchChanges {
+				// Wait for the selected primary to return rather than fall back to another CNI.
+				if _, err := os.Stat(config.masterPath); !errors.Is(err, os.ErrNotExist) {
+					if err := o.createMultusConfig(&config); err != nil && !errors.Is(err, os.ErrNotExist) {
+						fmt.Fprintf(os.Stderr, "failed to update Multus config: %v\n", err)
 					}
-					masterConfigExists = false
-					continue
-				}
-
-				if !masterConfigExists {
-					fmt.Printf("Master plugin @ %q was restored. Regenerating given configuration.\n", masterConfigFilePath)
-					masterConfigExists = true
-				}
-
-				masterConfigFilePath, masterConfigHash, err = opt.createMultusConfig(masterConfigHash)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "failed to create multus config: %v\n", err)
-					return
 				}
 			}
+			config.removeObsolete()
 		}
-	} else {
-		// wait until signal received
-		<-ctx.Done()
 	}
 }
 
