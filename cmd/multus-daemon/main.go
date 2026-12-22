@@ -211,6 +211,14 @@ func startMultusDaemon(ctx context.Context, daemonConfig *srv.ControllerNetConf,
 
 	server.Start(ctx, l)
 
+	if daemonConfig.NRI != nil && daemonConfig.NRI.Enabled {
+		nriPlugin, err := srv.NewNRIPlugin(server, daemonConfig.NRI)
+		if err != nil {
+			return fmt.Errorf("failed to initialize NRI plugin: %w", err)
+		}
+		nriPlugin.Start(ctx)
+	}
+
 	go func() {
 		<-ctx.Done()
 		server.Shutdown(context.Background())
