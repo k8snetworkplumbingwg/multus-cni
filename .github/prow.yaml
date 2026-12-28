@@ -1,0 +1,85 @@
+# prow-github-actions label configuration.
+# Every key under `labels` becomes a /<key> command (when listed in prow-commands).
+# Run the label-sync job once (Actions tab -> Prow -> Run workflow) so the labels exist.
+labels:
+  kind:
+    - name: bug
+      color: e11d21
+      description: Categorizes issue or PR as related to a bug.
+    - name: cleanup
+      color: c5def5
+      description: Categorizes issue or PR as related to cleaning up code, process, or technical debt.
+    - name: documentation
+      color: c7def8
+      description: Categorizes issue or PR as related to documentation.
+    - name: feature
+      color: c7def8
+      description: Categorizes issue or PR as related to a new feature.
+    - name: failing-test
+      color: e11d21
+      description: Categorizes issue or PR as related to a consistently or frequently failing test.
+    - name: regression
+      color: e11d21
+      description: Categorizes issue or PR as related to a regression from a prior release.
+  priority:
+    values:
+      - name: critical-urgent
+        color: e11d21
+        description: Highest priority. Must be actively worked on as someone's top priority right now.
+      - name: important-soon
+        color: eb6420
+        description: Must be staffed and worked on either currently or very soon, ideally in time for the next release.
+      - name: important-longterm
+        color: eb6420
+        description: Important over the long term, but may not be staffed and/or may need multiple releases to complete.
+      - name: backlog
+        color: fbca04
+        description: Higher priority than priority/awaiting-more-evidence.
+      - name: awaiting-more-evidence
+        color: fef2c0
+        description: Lowest priority. Possibly useful, but not yet enough support to actually get it done.
+    exclusive: true
+  area:
+    - api
+    - build
+    - ci
+    - deployment
+    - docs
+    - e2e
+    - release
+  lifecycle:
+    values:
+      - name: frozen
+        color: d3e2f0
+        description: Indicates that an issue or PR should not be auto-closed due to staleness.
+      - name: stale
+        color: '795548'
+        description: Denotes an issue or PR has remained open with no activity and has become stale.
+      - name: rotten
+        color: '604460'
+        description: Denotes an issue or PR that has aged beyond stale and will be auto-closed.
+    exclusive: true
+  do-not-merge:
+    - name: hold
+      color: e11d21
+      description: Indicates that a PR should not merge because someone has issued a /hold command.
+    - name: work-in-progress
+      color: e11d21
+      description: Indicates that a PR should not merge because it is a work in progress.
+    - name: invalid-owners-file
+      color: e11d21
+      description: Indicates that a PR should not merge because it has an invalid OWNERS file in it.
+  size:
+    - XS
+    - S
+    - M
+    - L
+    - XL
+    - XXL
+
+# Automatic merging on /lgtm (/approve on OWNERS repositories) is disabled for
+# now: merging stays with a human. We may enable it in the future by setting
+# merge_on_events: true (k8s-style tide; see the prow-github-actions
+# automatic-merging docs).
+tide:
+  merge_on_events: false
