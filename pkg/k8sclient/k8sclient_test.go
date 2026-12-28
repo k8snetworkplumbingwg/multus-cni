@@ -442,6 +442,33 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(err).To(MatchError(fmt.Sprintf("GetNetworkDelegates: failed getting the delegate: GetCNIConfig: err in GetCNIConfigFromFile: Error loading CNI config file %s: error parsing configuration: invalid character 'a' looking for beginning of value", net2Name)))
 	})
 
+	It("preserves device-plugin allocation for default network device-info", func() {
+		const resourceName = "example.com/vf"
+		const deviceID = "0000:21:02.1"
+		pod := testutils.NewFakePod(fakePodName, "", "")
+		clientInfo := NewFakeClientInfo()
+		clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+			return &fakeResourceClient{resourceMap: map[string]*types.ResourceInfo{
+				resourceName: {DeviceIDs: []string{deviceID}},
+			}}, nil
+		}
+		nad := testutils.NewFakeNetAttachDef(pod.Namespace, "default-net", `{"name":"default-net","type":"test-cni","cniVersion":"0.4.0"}`)
+		nad.Annotations = map[string]string{resourceNameAnnot: resourceName}
+		_, err := clientInfo.AddNetAttachDef(nad)
+		Expect(err).NotTo(HaveOccurred())
+		conf, err := types.LoadNetConf([]byte(`{"name":"multus","type":"multus","clusterNetwork":"default-net","multusNamespace":"test"}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = GetDefaultNetworks(pod, conf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conf.Delegates).To(HaveLen(1))
+		defaultNet := conf.Delegates[0]
+		Expect(defaultNet.MasterPlugin).To(BeTrue())
+		Expect(defaultNet.Name).To(Equal("test/default-net"))
+		Expect(defaultNet.DeviceID).To(Equal(deviceID))
+		Expect(defaultNet.ResourceName).To(Equal(resourceName))
+	})
+
 	It("retrieves cluster network from CRD", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "", "")
 		conf := `{
@@ -1629,17 +1656,6 @@ users:
 		})
 
 		Context("when pod has a DRA claim and the NAD carries a resourceName annotation", func() {
-			// Override getResourceClientFunc so the kubelet stub returns an empty map,
-			// letting us isolate the DRA branch in getKubernetesDelegate.
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeEmptyResourceClient{}, nil
-				}
-			})
-			AfterEach(func() { getResourceClientFunc = origGetResourceClient })
-
 			It("should populate resourceMap from the DRA ResourceSlice when resourceMap is nil", func() {
 				const fakePodName = "dra-test-pod"
 				const fakeNamespace = "default"
@@ -1660,6 +1676,9 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+					return &fakeEmptyResourceClient{}, nil
+				}
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -1986,20 +2005,6 @@ users:
 		})
 
 		Context("when DRA client fails to get resources", func() {
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				// Stub kubelet so we get past device-plugin checkpoint/socket and exercise draclient.
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeEmptyResourceClient{}, nil
-				}
-			})
-
-			AfterEach(func() {
-				getResourceClientFunc = origGetResourceClient
-			})
-
 			It("should return an error from getKubernetesDelegate", func() {
 				const fakePodName string = "dra-fail-pod"
 				const fakeNamespace string = "default"
@@ -2026,6 +2031,9 @@ users:
 
 				// Setup client
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+					return &fakeEmptyResourceClient{}, nil
+				}
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -2152,26 +2160,15 @@ users:
 		})
 
 		Context("when pod has both device-plugin resources and a DRA ResourceClaim", func() {
-			// Both tests override getResourceClientFunc so the kubelet stub returns a pre-seeded
-			// SR-IOV device-plugin allocation, letting us exercise the combined kubelet+DRA path.
 			const sriovResourceName = "openshift/sriov"
 			const sriovDeviceIDKubelet = "0000:01:00.4"
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeResourceClient{
-						resourceMap: map[string]*types.ResourceInfo{
-							sriovResourceName: {DeviceIDs: []string{sriovDeviceIDKubelet}},
-						},
-					}, nil
-				}
-			})
-
-			AfterEach(func() {
-				getResourceClientFunc = origGetResourceClient
-			})
+			getResourceClient := func() (types.ResourceClient, error) {
+				return &fakeResourceClient{
+					resourceMap: map[string]*types.ResourceInfo{
+						sriovResourceName: {DeviceIDs: []string{sriovDeviceIDKubelet}},
+					},
+				}, nil
+			}
 
 			It("should merge kubelet device-plugin entry with DRA SR-IOV claim that has full CNI attributes", func() {
 				const fakePodName = "hybrid-sriov-pod"
@@ -2192,6 +2189,7 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = getResourceClient
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -2259,6 +2257,7 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = getResourceClient
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
