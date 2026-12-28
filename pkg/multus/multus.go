@@ -51,6 +51,7 @@ const (
 	shortPollDuration    = 250 * time.Millisecond
 	informerPollDuration = 50 * time.Millisecond
 	shortPollTimeout     = 2500 * time.Millisecond
+	informerPollTimeout  = 10 * time.Second
 )
 
 var (
@@ -674,7 +675,8 @@ func cmdPluginErr(k8sArgs *types.K8sArgs, confName string, format string, args .
 func isCriticalRequestRetriable(err error) bool {
 	logging.Debugf("isCriticalRequestRetriable: %v", err)
 	errorTypesAllowingRetry := []func(error) bool{
-		errors.IsServiceUnavailable, errors.IsInternalError, k8snet.IsConnectionReset, k8snet.IsConnectionRefused}
+		errors.IsServiceUnavailable, errors.IsInternalError, errors.IsTooManyRequests,
+		k8snet.IsConnectionReset, k8snet.IsConnectionRefused}
 	for _, f := range errorTypesAllowingRetry {
 		if f(err) {
 			return true
@@ -723,20 +725,20 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 		return false
 	}
 
-	if kubeClient.PodInformer != nil {
+	hasInformer := kubeClient.PodInformer != nil
+	pollTimeout := shortPollTimeout
+	if hasInformer {
 		logging.Debugf("GetPod for [%s/%s] will use informer cache", podNamespace, podName)
-		// Use short retry intervals with the informer since it's a local cache
 		pollDuration = informerPollDuration
-		// Retry NotFound on ADD since the cache may be a bit behind the apiserver
+		pollTimeout = informerPollTimeout
 		retryOnNotFound = func(e error) bool {
 			return !isDel && errors.IsNotFound(e)
 		}
 	}
 
 	var pod *v1.Pod
-	if err := wait.PollImmediate(pollDuration, shortPollTimeout, func() (bool, error) {
+	if err := wait.PollImmediate(pollDuration, pollTimeout, func() (bool, error) {
 		var getErr error
-		// Use context with a short timeout so the call to API server doesn't take too long.
 		ctx, cancel := context.WithTimeout(context.TODO(), pollDuration)
 		defer cancel()
 		pod, getErr = kubeClient.GetPodContext(ctx, podNamespace, podName)
@@ -746,16 +748,14 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 		return pod != nil, getErr
 	}); err != nil {
 		if errors.IsNotFound(err) {
-			// When pods are not found, this is "OK", it's a known condition for rapidly deleted pods, we'll just warn on it.
 			if !isDel {
 				logging.Verbosef("Warning: GetPod for [%s/%s] resulted in pod not found during CNI ADD (pod may have already been deleted): %v", podNamespace, podName, err)
 			}
 			return nil, errPodNotFound
 		}
-		// Try one more time to get the pod directly from the apiserver;
-		// TODO: figure out why static pods don't show up via the informer
-		// and always hit this case.
-		pod, err = getLivePod(kubeClient, k8sArgs, podNamespace, podName, "live query retry", pollDuration)
+		// Try one more time directly from the apiserver; static pods
+		// don't appear in the informer and always need this fallback.
+		pod, err = getLivePod(kubeClient, k8sArgs, podNamespace, podName, "live query retry", shortPollTimeout)
 		if err != nil {
 			return nil, err
 		}

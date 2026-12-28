@@ -1631,10 +1631,10 @@ users:
 		Context("when pod has a DRA claim and the NAD carries a resourceName annotation", func() {
 			// Override getResourceClientFunc so the kubelet stub returns an empty map,
 			// letting us isolate the DRA branch in getKubernetesDelegate.
-			var origGetResourceClient func(string) (types.ResourceClient, error)
+			var origGetResourceClient func(string, *v1.Pod) (types.ResourceClient, error)
 			BeforeEach(func() {
 				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
+				getResourceClientFunc = func(string, *v1.Pod) (types.ResourceClient, error) {
 					return &fakeEmptyResourceClient{}, nil
 				}
 			})
@@ -1986,12 +1986,12 @@ users:
 		})
 
 		Context("when DRA client fails to get resources", func() {
-			var origGetResourceClient func(string) (types.ResourceClient, error)
+			var origGetResourceClient func(string, *v1.Pod) (types.ResourceClient, error)
 
 			BeforeEach(func() {
 				origGetResourceClient = getResourceClientFunc
 				// Stub kubelet so we get past device-plugin checkpoint/socket and exercise draclient.
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
+				getResourceClientFunc = func(string, *v1.Pod) (types.ResourceClient, error) {
 					return &fakeEmptyResourceClient{}, nil
 				}
 			})
@@ -2156,11 +2156,11 @@ users:
 			// SR-IOV device-plugin allocation, letting us exercise the combined kubelet+DRA path.
 			const sriovResourceName = "openshift/sriov"
 			const sriovDeviceIDKubelet = "0000:01:00.4"
-			var origGetResourceClient func(string) (types.ResourceClient, error)
+			var origGetResourceClient func(string, *v1.Pod) (types.ResourceClient, error)
 
 			BeforeEach(func() {
 				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
+				getResourceClientFunc = func(string, *v1.Pod) (types.ResourceClient, error) {
 					return &fakeResourceClient{
 						resourceMap: map[string]*types.ResourceInfo{
 							sriovResourceName: {DeviceIDs: []string{sriovDeviceIDKubelet}},

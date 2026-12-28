@@ -24,7 +24,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -47,7 +49,8 @@ var (
 
 type fakeResourceServer struct {
 	podresourcesapi.UnimplementedPodResourcesListerServer
-	server *grpc.Server
+	server    *grpc.Server
+	listCalls int32
 }
 
 // TODO: This is stub code for test, but we may need to change for the testing we use this API in the future...
@@ -61,6 +64,7 @@ func (m *fakeResourceServer) Get(_ context.Context, _ *podresourcesapi.GetPodRes
 }
 
 func (m *fakeResourceServer) List(_ context.Context, _ *podresourcesapi.ListPodResourcesRequest) (*podresourcesapi.ListPodResourcesResponse, error) {
+	atomic.AddInt32(&m.listCalls, 1)
 	devs := []*podresourcesapi.ContainerDevices{
 		{
 			ResourceName: "resource",
@@ -174,12 +178,12 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 
 	Context("GetResourceClient()", func() {
 		It("should return no error", func() {
-			_, err := GetResourceClient(testKubeletSocket.Path)
+			_, err := GetResourceClient(testKubeletSocket.Path, nil)
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("should fail with missing file", func() {
-			_, err := GetResourceClient("unix:/sampleSocketString")
+			_, err := GetResourceClient("unix:/sampleSocketString", nil)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("error reading file"))
 		})
@@ -201,7 +205,7 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 					},
 				},
 			}
-			client, err := getKubeletClient(testKubeletSocket)
+			client, err := getKubeletClient(testKubeletSocket, fakePod)
 			Expect(err).NotTo(HaveOccurred())
 
 			outputRMap := map[string]*mtypes.ResourceInfo{
@@ -216,8 +220,60 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 		It("should return an error with garbage socket value", func() {
 			u, err := url.Parse("/badfilepath!?//")
 			Expect(err).NotTo(HaveOccurred())
-			_, err = getKubeletClient(u)
+			_, err = getKubeletClient(u, nil)
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Context("getKubeletClient() cache", func() {
+		BeforeEach(func() {
+			// Start each spec with an empty cache and a clean call counter.
+			resourceCache.Lock()
+			resourceCache.socket = ""
+			resourceCache.resources = nil
+			resourceCache.expiry = time.Time{}
+			resourceCache.Unlock()
+			atomic.StoreInt32(&fakeServer.listCalls, 0)
+		})
+
+		It("serves a cached snapshot to a second request for the same pod without calling kubelet again", func() {
+			fakePod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-name", Namespace: "pod-namespace"}}
+
+			_, err := getKubeletClient(testKubeletSocket, fakePod)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = getKubeletClient(testKubeletSocket, fakePod)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(atomic.LoadInt32(&fakeServer.listCalls)).To(Equal(int32(1)))
+		})
+
+		It("refetches when the cached snapshot lacks the requested pod", func() {
+			// The fake kubelet only ever reports "pod-name"/"pod-namespace",
+			// so a request for a pod it never allocated devices to always
+			// misses the cache and re-lists, instead of silently returning
+			// another pod's stale snapshot.
+			fakePod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-name", Namespace: "pod-namespace"}}
+			otherPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "other-namespace"}}
+
+			_, err := getKubeletClient(testKubeletSocket, fakePod)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = getKubeletClient(testKubeletSocket, otherPod)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(atomic.LoadInt32(&fakeServer.listCalls)).To(Equal(int32(2)))
+		})
+
+		It("does not serve a cache entry built for a different socket", func() {
+			resourceCache.Lock()
+			resourceCache.socket = "/some/other/socket"
+			resourceCache.resources = []*podresourcesapi.PodResources{{Name: "pod-name", Namespace: "pod-namespace"}}
+			resourceCache.expiry = time.Now().Add(resourceCacheTTL)
+			resourceCache.Unlock()
+
+			_, err := getKubeletClient(testKubeletSocket, nil)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(atomic.LoadInt32(&fakeServer.listCalls)).To(Equal(int32(1)))
 		})
 	})
 
@@ -231,7 +287,7 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 					UID:       podUID,
 				},
 			}
-			client, err := getKubeletClient(testKubeletSocket)
+			client, err := getKubeletClient(testKubeletSocket, nil)
 			Expect(err).NotTo(HaveOccurred())
 			_, err = client.GetPodResourceMap(fakePod)
 			Expect(err).To(HaveOccurred())
@@ -248,7 +304,7 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 					UID:       podUID,
 				},
 			}
-			client, err := getKubeletClient(testKubeletSocket)
+			client, err := getKubeletClient(testKubeletSocket, nil)
 			Expect(err).NotTo(HaveOccurred())
 			_, err = client.GetPodResourceMap(fakePod)
 			Expect(err).To(HaveOccurred())
@@ -266,7 +322,7 @@ var _ = Describe("Kubelet resource endpoint data read operations", func() {
 				},
 			}
 
-			client, err := getKubeletClient(testKubeletSocket)
+			client, err := getKubeletClient(testKubeletSocket, nil)
 			Expect(err).NotTo(HaveOccurred())
 
 			emptyRMap := map[string]*mtypes.ResourceInfo{}
