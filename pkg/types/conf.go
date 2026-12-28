@@ -560,7 +560,7 @@ func LoadNetConf(bytes []byte) (*NetConf, error) {
 	// the master plugin. Kubernetes CRD delegates are then appended to
 	// the existing delegate list and all delegates executed in-order.
 
-	if len(netconf.RawDelegates) == 0 && netconf.ClusterNetwork == "" {
+	if !netconf.SkipClusterNetwork && len(netconf.RawDelegates) == 0 && netconf.ClusterNetwork == "" {
 		return nil, logging.Errorf("LoadNetConf: at least one delegate/clusterNetwork must be specified")
 	}
 
@@ -576,7 +576,7 @@ func LoadNetConf(bytes []byte) (*NetConf, error) {
 	}
 
 	// get RawDelegates and put delegates field
-	if netconf.ClusterNetwork == "" {
+	if !netconf.SkipClusterNetwork && netconf.ClusterNetwork == "" {
 		// for Delegates
 		if len(netconf.RawDelegates) == 0 {
 			return nil, logging.Errorf("LoadNetConf: at least one delegate must be specified")

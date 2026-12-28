@@ -67,6 +67,10 @@ type NetConf struct {
 
 	// Retry delegate DEL message to next when some error
 	RetryDeleteOnError bool `json:"retryDeleteOnError"`
+
+	// SkipClusterNetwork omits the default clusterNetwork and master plugin,
+	// attaching only secondary NetworkAttachmentDefinitions (KEP-6313 isolated pods).
+	SkipClusterNetwork bool `json:"skipClusterNetwork,omitempty"`
 }
 
 // RuntimeConfig specifies CNI RuntimeConfig

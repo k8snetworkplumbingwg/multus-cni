@@ -830,7 +830,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 	// This will only be initialized once and all delegate objects can reference this to look up device info.
 	var resourceMap map[string]*types.ResourceInfo
 
-	if n.ClusterNetwork != "" {
+	if !n.SkipClusterNetwork && n.ClusterNetwork != "" {
 		resourceMap, err = k8s.GetDefaultNetworks(pod, n, kubeClient, resourceMap)
 		if err != nil {
 			return nil, cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
@@ -845,7 +845,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 	}
 
 	// we add to the auxiliary CNI chain here.
-	if n.AuxiliaryCNIChainName != "" {
+	if !n.SkipClusterNetwork && n.AuxiliaryCNIChainName != "" {
 		logging.Debugf("Using AuxiliaryCNIChainName: %v", n.AuxiliaryCNIChainName)
 
 		// create an passthru cni conflist configuration with our aux chain cni chain name.
@@ -1107,15 +1107,17 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 					v.ConfListPlugin = true
 				}
 			}
-			// First delegate is always the master plugin
-			in.Delegates[0].MasterPlugin = true
+			// First delegate is only the master plugin when clusterNetwork is not skipped.
+			if !in.SkipClusterNetwork && len(in.Delegates) > 0 {
+				in.Delegates[0].MasterPlugin = true
+			}
 		}
 	}
 
 	if !useCacheConf {
 		// Fetch delegates again if cache is not exist and pod info can be read
 		if os.IsNotExist(err) && pod != nil {
-			if in.ClusterNetwork != "" {
+			if !in.SkipClusterNetwork && in.ClusterNetwork != "" {
 				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
 				if err != nil {
 					return cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
