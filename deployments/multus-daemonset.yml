@@ -208,6 +208,15 @@ spec:
         securityContext:
           privileged: true
         terminationMessagePolicy: FallbackToLogsOnError
+        startupProbe:
+          exec:
+            command:
+            - /thin_entrypoint
+            - --check-ready
+          periodSeconds: 2
+          failureThreshold: 10
+          successThreshold: 1
+          timeoutSeconds: 5
         volumeMounts:
         - name: cni
           mountPath: /host/etc/cni/net.d
