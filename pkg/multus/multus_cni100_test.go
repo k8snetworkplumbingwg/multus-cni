@@ -149,9 +149,10 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			ContainerID: "123456789",
 			Netns:       testNS.Path(),
 			IfName:      "eth0",
-			StdinData: []byte(`{
+			StdinData: []byte(fmt.Sprintf(`{
 	    "name": "node-cni-network",
 	    "type": "multus",
+	    "cniDir": %q,
 	    "readinessindicatorfile": "/tmp/foo.multus.conf",
 	    "defaultnetworkwaitseconds": 3,
 	    "delegates": [{
@@ -163,7 +164,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 	        "cniVersion": "1.0.0",
 	        "type": "other-plugin"
 	    }]
-	}`),
+	}`, tmpDir)),
 		}
 
 		logging.SetLogLevel("verbose")
@@ -206,6 +207,14 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 
 		err = CmdCheck(args, fExec, nil)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(fExec.chkIndex).To(Equal(2))
+
+		By("falling back to static delegates when the scratch cache is missing")
+		path := filepath.Join(tmpDir, args.ContainerID)
+		Expect(os.Rename(path, path+".bak")).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(4))
+		Expect(os.Rename(path+".bak", path)).To(Succeed())
 
 		err = CmdDel(args, fExec, nil)
 		Expect(err).NotTo(HaveOccurred())
@@ -558,7 +567,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	It("executes delegates with runtimeConfigs", func() {
+	DescribeTable("executes delegates with runtimeConfigs", func(conflist, capabilities bool) {
 		podNet := `[{"name":"net1",
                              "mac": "c2:11:22:33:44:66",
                              "ips": [ "10.0.0.1" ],
@@ -584,21 +593,29 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		"capabilities": {"mac": true, "ips": true, "bandwidth": true, "portMappings": true},
 		"cniVersion": "1.0.0"
 	}`
+		if !capabilities {
+			net1 = `{"name":"net1","type":"mynet","cniVersion":"1.0.0"}`
+		}
+		if conflist {
+			net1 = fmt.Sprintf(`{"name":"net1","cniVersion":"1.0.0","plugins":[%s]}`, net1)
+		}
 		args := &skel.CmdArgs{
 			ContainerID: "123456789",
 			Netns:       testNS.Path(),
 			IfName:      "eth0",
 			Args:        fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", fakePod.ObjectMeta.Name, fakePod.ObjectMeta.Namespace),
-			StdinData: []byte(`{
+			StdinData: []byte(fmt.Sprintf(`{
 	    "name": "node-cni-network",
 	    "type": "multus",
+	    "cniVersion": "1.0.0",
+	    "cniDir": %q,
 	    "kubeconfig": "/etc/kubernetes/node-kubeconfig.yaml",
 	    "delegates": [{
 	        "name": "weave1",
 	        "cniVersion": "1.0.0",
 	        "type": "weave-net"
 	    }]
-	}`),
+	}`, tmpDir)),
 		}
 
 		fExec := newFakeExec()
@@ -646,8 +663,15 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		},
 		"cniVersion": "1.0.0"
 	}`
+		if !capabilities {
+			expectedNet1 = net1
+		}
+		expectedEnv := []string{
+			fmt.Sprintf("CNI_ARGS=IgnoreUnknown=true;K8S_POD_NAMESPACE=%s;K8S_POD_NAME=%s;"+
+				"K8S_POD_INFRA_CONTAINER_ID=;K8S_POD_UID=;MAC=c2:11:22:33:44:66;IP=10.0.0.1", fakePod.Namespace, fakePod.Name),
+		}
 		fExec.addPlugin100(nil, "eth0", expectedConf1, expectedResult1, nil)
-		fExec.addPlugin100(nil, "net1", expectedNet1, &cni100.Result{
+		fExec.addPlugin100(expectedEnv, "net1", expectedNet1, &cni100.Result{
 			CNIVersion: "1.0.0",
 			IPs: []*cni100.IPConfig{{
 				Address: *testhelpers.EnsureCIDR("1.1.1.3/24"),
@@ -670,7 +694,43 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		// plugin 1 is the masterplugin
 		Expect(reflect.DeepEqual(r, expectedResult1)).To(BeTrue())
 
-	})
+		By("checking the scratch cache lacks bandwidth and port mappings as in older releases")
+		delegates, _, err := loadDelegates(args.ContainerID, tmpDir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(delegates).To(HaveLen(2))
+		Expect(delegates[1].BandwidthRequest).To(BeNil())
+		Expect(delegates[1].PortMappingsRequest).To(BeNil())
+
+		By("passing the same CNI_ARGS and runtime config to CHECK as to ADD")
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(len(fExec.plugins)))
+
+		// Bandwidth and port mappings need the libcni cache, but the delegate
+		// still has the requested addresses for CNI_ARGS.
+		if capabilities {
+			fExec.plugins["net1"].expectedConf = `{
+				"name":"net1","type":"mynet","cniVersion":"1.0.0",
+				"capabilities":{"mac":true,"ips":true,"bandwidth":true,"portMappings":true},
+				"runtimeConfig":{"ips":["10.0.0.1"],"mac":"c2:11:22:33:44:66"}
+			}`
+		}
+		path := filepath.Join(tmpDir, "results", "net1-"+args.ContainerID+"-net1")
+		Expect(path).To(BeAnExistingFile())
+
+		By("replaying MAC and IP when libcni has only a result")
+		Expect(os.WriteFile(path, []byte(`{"cniVersion":"1.0.0"}`), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(2 * len(fExec.plugins)))
+
+		By("replaying MAC and IP without the libcni cache")
+		Expect(os.Remove(path)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(3 * len(fExec.plugins)))
+	},
+		Entry("for a single plugin", false, true),
+		Entry("for a single plugin without capabilities", false, false),
+		Entry("for a conflist", true, true),
+	)
 
 	It("executes delegates and kubernetes networks", func() {
 		fakePod := testhelpers.NewFakePod("testpod", "net1,net2", "")
@@ -886,14 +946,16 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			Netns:       testNS.Path(),
 			IfName:      "eth0",
 			Args:        fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", fakePod.ObjectMeta.Name, fakePod.ObjectMeta.Namespace),
-			StdinData: []byte(`{
+			StdinData: []byte(fmt.Sprintf(`{
 	    "name": "node-cni-network",
 	    "type": "multus",
+	    "cniVersion": "1.0.0",
+	    "cniDir": %q,
 	    "kubeconfig": "/etc/kubernetes/node-kubeconfig.yaml",
 	    "defaultNetworks": [],
 	    "clusterNetwork": "net1",
 	    "delegates": []
-	}`),
+	}`, tmpDir)),
 		}
 
 		fExec := newFakeExec()
@@ -909,9 +971,82 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		Expect(fExec.addIndex).To(Equal(len(fExec.plugins)))
 		Expect(reflect.DeepEqual(result, expectedResult1)).To(BeTrue())
 
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(1))
+
 		err = CmdDel(args, fExec, fKubeClient)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fExec.delIndex).To(Equal(len(fExec.plugins)))
+	})
+
+	It("checks cached conflists and skips networks that do not support CHECK", func() {
+		client := NewFakeClientInfo()
+		_, err := client.AddPod(testhelpers.NewFakePod("testpod", "", ""))
+		Expect(err).NotTo(HaveOccurred())
+		args := &skel.CmdArgs{
+			ContainerID: "check-cache",
+			Netns:       testNS.Path(),
+			IfName:      "eth0",
+			Args:        "K8S_POD_NAME=testpod;K8S_POD_NAMESPACE=test",
+			StdinData: []byte(fmt.Sprintf(`{
+				"name":"multus","type":"multus","cniVersion":"1.0.0",
+				"clusterNetwork":"primary","cniDir":%q,
+				"defaultNetworks":["legacy","disabled","extra"]
+			}`, tmpDir)),
+		}
+		for name, config := range map[string]string{
+			"primary":  `{"name":"primary","cniVersion":"1.0.0","plugins":[{"type":"bridge","bridge":"br0"}]}`,
+			"legacy":   `{"name":"legacy","cniVersion":"0.3.1","type":"macvlan"}`,
+			"disabled": `{"name":"disabled","cniVersion":"1.0.0","disableCheck":true,"plugins":[{"type":"bridge"}]}`,
+			"extra":    `{"name":"extra","cniVersion":"0.4.0","type":"macvlan"}`,
+		} {
+			_, err := client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef("kube-system", name, config))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		fExec := newFakeExec()
+		result := &cni100.Result{CNIVersion: "1.0.0"}
+		fExec.addPlugin100(nil, "eth0", `{"name":"primary","type":"bridge","bridge":"br0","cniVersion":"1.0.0"}`, result, nil)
+		fExec.addPlugin100(nil, "net1", "", result, nil)
+		fExec.addPlugin100(nil, "net2", "", result, nil)
+		fExec.addPlugin100(nil, "net3", `{"name":"extra","type":"macvlan","cniVersion":"0.4.0"}`, result, nil)
+		_, err = CmdAdd(args, fExec, client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fExec.addIndex).To(Equal(4))
+		fExec.plugins["net1"].err = errors.New("unexpected legacy CHECK")
+		fExec.plugins["net2"].err = errors.New("unexpected disabled CHECK")
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(2))
+
+		By("letting libcni handle a legacy result-only cache")
+		path := filepath.Join(tmpDir, "results", "primary-"+args.ContainerID+"-eth0")
+		Expect(path).To(BeAnExistingFile())
+		Expect(os.WriteFile(path, []byte(`{"cniVersion":"1.0.0"}`), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(4))
+
+		By("reporting a malformed result instead of skipping the check")
+		Expect(os.WriteFile(path, []byte("{"), 0600)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(HaveOccurred())
+		Expect(fExec.chkIndex).To(Equal(4))
+
+		By("still calling the plugin without a cached result")
+		Expect(os.Remove(path)).To(Succeed())
+		Expect(CmdCheck(args, fExec, nil)).To(Succeed())
+		Expect(fExec.chkIndex).To(Equal(6))
+	})
+
+	It("does not report successful CHECK without a usable cluster network cache", func() {
+		args := &skel.CmdArgs{
+			ContainerID: "check-cache",
+			IfName:      "eth0",
+			StdinData:   []byte(fmt.Sprintf(`{"clusterNetwork":"primary","cniDir":%q}`, tmpDir)),
+		}
+		cachePath := filepath.Join(tmpDir, args.ContainerID)
+		Expect(CmdCheck(args, newFakeExec(), nil)).To(MatchError(ContainSubstring(cachePath)))
+		for _, data := range []string{"[", "[]", "[null]"} {
+			Expect(saveScratchNetConf(args.ContainerID, tmpDir, []byte(data))).To(Succeed())
+			Expect(CmdCheck(args, newFakeExec(), nil)).To(MatchError(ContainSubstring(cachePath)))
+		}
 	})
 
 	It("executes clusterNetwork delegate with a shared informer", func() {
@@ -1206,6 +1341,7 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			StdinData: []byte(fmt.Sprintf(`{
 	    "name": "node-cni-network",
 	    "type": "multus",
+	    "cniVersion": "1.0.0",
 	    "kubeconfig": "/etc/kubernetes/node-kubeconfig.yaml",
 	    "cniDir": "%s",
 	    "delegates": [{
@@ -1253,6 +1389,12 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 		cacheFilePath := fmt.Sprintf("%s/%s", tmpCNIDir, "123456789")
 		_, err = os.Stat(cacheFilePath)
 		Expect(err).NotTo(HaveOccurred())
+
+		By("propagating CHECK errors from the pod's secondary network")
+		fExec.plugins["net1"].err = errors.New("secondary network unavailable")
+		Expect(CmdCheck(args, fExec, nil)).To(MatchError(fExec.plugins["net1"].err))
+		Expect(fExec.chkIndex).To(Equal(2))
+		fExec.plugins["net1"].err = nil
 
 		By("Delete and check net count is not incremented")
 		err = CmdDel(args, fExec, fKubeClient)

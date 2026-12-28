@@ -83,12 +83,32 @@ func saveScratchNetConf(containerID, dataDir string, netconf []byte) error {
 	return err
 }
 
-func consumeScratchNetConf(containerID, dataDir string) ([]byte, string, error) {
-	logging.Debugf("consumeScratchNetConf: %s, %s", containerID, dataDir)
+// loadDelegates restores the networks selected during ADD without consuming
+// the cache. Only DEL removes it, after the delegates have been called.
+func loadDelegates(containerID, dataDir string) ([]*types.DelegateNetConf, string, error) {
+	logging.Debugf("loadDelegates: %s, %s", containerID, dataDir)
 	path := filepath.Join(dataDir, containerID)
 
 	b, err := os.ReadFile(path)
-	return b, path, err
+	if err != nil {
+		return nil, path, fmt.Errorf("read delegate cache: %w", err)
+	}
+	var delegates []*types.DelegateNetConf
+	if err := json.Unmarshal(b, &delegates); err != nil {
+		return nil, path, fmt.Errorf("decode delegate cache %q: %w", path, err)
+	}
+	if len(delegates) == 0 {
+		return nil, path, fmt.Errorf("no delegates in cache %q", path)
+	}
+	for i, delegate := range delegates {
+		if delegate == nil {
+			return nil, path, fmt.Errorf("invalid delegate at index %d in cache %q", i, path)
+		}
+		// These internal flags are not serialized in the scratch cache.
+		delegate.MasterPlugin = i == 0
+		delegate.ConfListPlugin = len(delegate.ConfList.Plugins) != 0
+	}
+	return delegates, path, nil
 }
 
 func getIfname(delegate *types.DelegateNetConf, argif string, idx int) string {
@@ -121,9 +141,9 @@ func getDelegateDeviceInfo(_ *types.DelegateNetConf, runtimeConf *libcni.Runtime
 }
 
 // saveDelegates writes the pod's delegate list to the scratch cache under CNIDir
-// so CmdDel can reload it when the pod is already gone from the API. Conflist
-// delegates are prepared for cache first: housekeeping Bytes are lossy, but DEL
-// from cache uses Bytes when CNINetworkConfigList is not restored (json:"-").
+// so CHECK and DEL can use it even when the pod is gone from the API. Conflist
+// delegates are prepared first because the cache stores Bytes but omits
+// CNINetworkConfigList.
 func saveDelegates(containerID, dataDir string, delegates []*types.DelegateNetConf) error {
 	logging.Debugf("saveDelegates: %s, %s, %v", containerID, dataDir, delegates)
 	for _, delegate := range delegates {
@@ -230,6 +250,22 @@ func confAdd(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.Net
 	return result, nil
 }
 
+// libcni supplies prevResult during CHECK, but the caller must replay ADD's
+// CNI_ARGS and capabilities. Even plugins without capabilities can receive
+// IP and MAC through CNI_ARGS.
+func checkRuntimeConf(rt, cached *libcni.RuntimeConf, err error) *libcni.RuntimeConf {
+	if err != nil {
+		// Older libcni caches contain only a result. Let CHECK decode that
+		// format and report any errors reading the result or running the plugin.
+		logging.Debugf("could not load cached runtime config for %s: %v", rt.IfName, err)
+		return rt
+	}
+	if cached != nil {
+		return cached
+	}
+	return rt
+}
+
 func confCheck(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.NetConf, exec invoke.Exec) error {
 	logging.Debugf("confCheck: %v, %s", rt, string(rawNetconf))
 
@@ -242,9 +278,11 @@ func confCheck(rt *libcni.RuntimeConf, rawNetconf []byte, multusNetconf *types.N
 		return logging.Errorf("error in converting the raw bytes to conf: %v", err)
 	}
 
+	_, cached, cacheErr := cniNet.GetNetworkCachedConfig(conf, rt)
+	rt = checkRuntimeConf(rt, cached, cacheErr)
 	err = cniNet.CheckNetwork(context.Background(), conf, rt)
 	if err != nil {
-		return logging.Errorf("error in getting result from CheckNetwork: %v", err)
+		return fmt.Errorf("error in getting result from CheckNetwork: %w", err)
 	}
 
 	return err
@@ -356,9 +394,13 @@ func conflistCheck(rt *libcni.RuntimeConf, rawnetconflist []byte, cniConfList *l
 		}
 	}
 
+	if !confList.DisableCheck {
+		_, cached, cacheErr := cniNet.GetNetworkListCachedConfig(confList, rt)
+		rt = checkRuntimeConf(rt, cached, cacheErr)
+	}
 	err = cniNet.CheckNetworkList(context.Background(), confList, rt)
 	if err != nil {
-		return logging.Errorf("conflistCheck: error in getting result from CheckNetworkList: %v", err)
+		return fmt.Errorf("conflistCheck: error in getting result from CheckNetworkList: %w", err)
 	}
 
 	return err
@@ -421,6 +463,17 @@ func conflistStatus(rt *libcni.RuntimeConf, rawnetconflist []byte, multusNetconf
 	return err
 }
 
+// appendDelegateAddressArgs preserves the legacy CNI_ARGS used by plugins
+// that do not advertise IP and MAC capabilities.
+func appendDelegateAddressArgs(rt *libcni.RuntimeConf, delegate *types.DelegateNetConf) {
+	if delegate.MacRequest != "" {
+		rt.Args = append(rt.Args, [2]string{"MAC", delegate.MacRequest})
+	}
+	if delegate.IPRequest != nil {
+		rt.Args = append(rt.Args, [2]string{"IP", strings.Join(delegate.IPRequest, ",")})
+	}
+}
+
 // DelegateAdd ...
 func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, delegate *types.DelegateNetConf, rt *libcni.RuntimeConf, multusNetconf *types.NetConf) (cnitypes.Result, error) {
 	logging.Debugf("DelegateAdd: %v, %v, %v", exec, delegate, rt)
@@ -439,7 +492,6 @@ func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, dele
 			}
 
 			logging.Debugf("DelegateAdd: set MAC address %q to %q", delegate.MacRequest, rt.IfName)
-			rt.Args = append(rt.Args, [2]string{"MAC", delegate.MacRequest})
 		}
 
 		if delegate.IPRequest != nil {
@@ -455,10 +507,9 @@ func DelegateAdd(exec invoke.Exec, kubeClient *k8s.ClientInfo, pod *v1.Pod, dele
 				}
 			}
 
-			ips := strings.Join(delegate.IPRequest, ",")
-			logging.Debugf("DelegateAdd: set IP address %q to %q", ips, rt.IfName)
-			rt.Args = append(rt.Args, [2]string{"IP", ips})
+			logging.Debugf("DelegateAdd: set IP address %q to %q", delegate.IPRequest, rt.IfName)
 		}
+		appendDelegateAddressArgs(rt, delegate)
 	}
 
 	var result cnitypes.Result
@@ -537,12 +588,12 @@ func DelegateCheck(exec invoke.Exec, delegateConf *types.DelegateNetConf, rt *li
 	if delegateConf.ConfListPlugin {
 		err = conflistCheck(rt, delegateConf.Bytes, &delegateConf.CNINetworkConfigList, multusNetconf, exec)
 		if err != nil {
-			return logging.Errorf("DelegateCheck: error invoking ConflistCheck - %q: %v", delegateConf.ConfList.Name, err)
+			return fmt.Errorf("DelegateCheck: error invoking ConflistCheck - %q: %w", delegateConf.ConfList.Name, err)
 		}
 	} else {
 		err = confCheck(rt, delegateConf.Bytes, multusNetconf, exec)
 		if err != nil {
-			return logging.Errorf("DelegateCheck: error invoking DelegateCheck - %q: %v", delegateConf.Conf.Type, err)
+			return fmt.Errorf("DelegateCheck: error invoking DelegateCheck - %q: %w", delegateConf.Conf.Type, err)
 		}
 	}
 
@@ -1039,12 +1090,32 @@ func CmdCheck(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) 
 		return cmdErr(nil, "error getting k8s args: %v", err)
 	}
 
-	for idx, delegate := range in.Delegates {
+	// The input only contains static delegates. ADD also resolves the cluster
+	// network, default networks and attachments from pod annotations.
+	delegates, _, err := loadDelegates(args.ContainerID, in.CNIDir)
+	if err != nil {
+		if !stderrors.Is(err, os.ErrNotExist) || len(in.Delegates) == 0 {
+			return cmdErr(k8sArgs, "error loading delegates for CHECK: %v", err)
+		}
+		delegates = in.Delegates
+	}
+
+	for idx, delegate := range delegates {
 		ifName := getIfname(delegate, args.IfName, idx)
 
 		rt, _ := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, in.RuntimeConfig, delegate)
+		// libcni replaces these arguments with ADD's saved CNI_ARGS when
+		// available. Older result-only caches leave them up to Multus.
+		appendDelegateAddressArgs(rt, delegate)
 		err = DelegateCheck(exec, delegate, rt, in)
 		if err != nil {
+			// ADD may append networks or replace the primary via a pod
+			// annotation. These networks may predate CHECK (CNI 0.4.0).
+			dynamic := idx >= len(in.Delegates) || delegate.Name != in.Delegates[idx].Name
+			if dynamic && stderrors.Is(err, libcni.ErrorCheckNotSupp) {
+				continue
+			}
+			logging.Errorf("%v", err)
 			return err
 		}
 	}
@@ -1092,29 +1163,13 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		logging.Errorf("Multus: GetPod failed: %v, but continue to delete", err)
 	}
 
-	// Read the cache to get delegates json for the pod
-	netconfBytes, path, err := consumeScratchNetConf(args.ContainerID, in.CNIDir)
-	useCacheConf := false
-	if err == nil {
-		in.Delegates = []*types.DelegateNetConf{}
-		if err := json.Unmarshal(netconfBytes, &in.Delegates); err != nil {
-			logging.Errorf("Multus: failed to load netconf: %v", err)
-		} else {
-			useCacheConf = true
-			// check plugins field and enable ConfListPlugin if there is
-			for _, v := range in.Delegates {
-				if len(v.ConfList.Plugins) != 0 {
-					v.ConfListPlugin = true
-				}
-			}
-			// First delegate is always the master plugin
-			in.Delegates[0].MasterPlugin = true
-		}
-	}
-
-	if !useCacheConf {
+	delegates, path, err := loadDelegates(args.ContainerID, in.CNIDir)
+	useCacheConf := err == nil
+	if useCacheConf {
+		in.Delegates = delegates
+	} else {
 		// Fetch delegates again if cache is not exist and pod info can be read
-		if os.IsNotExist(err) && pod != nil {
+		if stderrors.Is(err, os.ErrNotExist) && pod != nil {
 			if in.ClusterNetwork != "" {
 				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
 				if err != nil {
