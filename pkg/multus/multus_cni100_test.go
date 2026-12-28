@@ -1102,7 +1102,9 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 				Fail("live Pod read without resource claims")
 				return true, nil, nil
 			})
-			Expect(podInformer.GetStore().Update(testhelpers.NewFakePod(pod.Name, "rail-a@net1", ""))).To(Succeed())
+			cachedPod := testhelpers.NewFakePod(pod.Name, "rail-a@net1", "")
+			cachedPod.Spec.NodeName = "node1"
+			Expect(podInformer.GetStore().Update(cachedPod)).To(Succeed())
 
 			_, err := CmdAdd(args, fExec, fKubeClient)
 			Expect(err).NotTo(HaveOccurred())
@@ -1119,6 +1121,21 @@ var _ = Describe("multus operations cniVersion 1.0.0 config", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(fExec.addIndex).To(Equal(2), "the patched live selection must be used")
 			Expect(cachedPod.Annotations).To(Equal(testhelpers.NewFakePod(pod.Name, "old-network@net1", "").Annotations))
+		})
+
+		It("uses the fresh selection when the cached Pod predates scheduling", func() {
+			// Without MULTUS_NODE_NAME the informer can still hold the Pod as it was
+			// before scheduling: no nodeName and no extended-resource claim status yet,
+			// so nothing on the cached copy marks it as a DRA Pod.
+			livePod := withExtendedResourceClaimStatus(testhelpers.NewFakePod(pod.Name, "rail-a@net1", ""))
+			livePod.Spec.NodeName = "node1"
+			_, err := fKubeClient.Client.CoreV1().Pods(pod.Namespace).Update(ctx, livePod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(podInformer.GetStore().Update(testhelpers.NewFakePod(pod.Name, "", ""))).To(Succeed())
+
+			_, err = CmdAdd(args, fExec, fKubeClient)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fExec.addIndex).To(Equal(2), "the live selection of the scheduled Pod must be used")
 		})
 	})
 

@@ -767,8 +767,12 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 	// runs after the pod informer cached the pod and before the sandbox ADD.
 	// Read those pods live so ADD observes the patched selection; other pods
 	// are never patched after the informer has cached them.
+	// A cached pod without a node name predates scheduling (possible when the
+	// informer is not filtered by MULTUS_NODE_NAME). The pod is bound by the time
+	// of ADD, so the cached copy may still lack an extended-resource claim and the
+	// networks a DRA driver added; read it live as well.
 	if !isDel && kubeClient.PodInformer != nil &&
-		(len(pod.Spec.ResourceClaims) > 0 || pod.Status.ExtendedResourceClaimStatus != nil) {
+		(len(pod.Spec.ResourceClaims) > 0 || pod.Status.ExtendedResourceClaimStatus != nil || pod.Spec.NodeName == "") {
 		logging.Debugf("Refreshing Pod [%s/%s] from API for ADD network selections", podNamespace, podName)
 		refreshedPod, refreshErr := getLivePod(kubeClient, k8sArgs, podNamespace, podName, "network selection refresh", shortPollTimeout)
 		if refreshErr != nil {
