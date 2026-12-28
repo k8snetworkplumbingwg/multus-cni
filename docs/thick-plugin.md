@@ -66,8 +66,13 @@ The server configuration is encoded in JSON, and allows the following keys:
 - `"socketDir"`: Specify the location where the unix domain socket used
 for client/server communication will be located. This is the location where the
 **Daemon** will read the configuration from. Defaults to `"/run/multus"`.
-- `"metricsPort"`: Metrics port (of multus' metric exporter); by default, no port
-is provided.
+- `"metricsPort"`: Serve `/metrics` on all available interfaces at this TCP port.
+The metrics server is disabled by default.
+- `"enablePprof"`: Enable Go profiling on the metrics port. Defaults to `false`
+and requires `"metricsPort"`. Both ends of the TCP connection must use loopback
+addresses. From the node, use `http://127.0.0.1:<port>/debug/pprof/` or
+`http://[::1]:<port>/debug/pprof/`. Requests to the node IP can still scrape
+`/metrics` but receive HTTP 404 for profiling endpoints.
 - `"logFile"`: the path to where the daemon logs will be persisted.
 - `"logLevel"`: the logging level for the multus daemon logs.
 - `"logToStderr"`: enable this to have the daemon multus logs echoed to stderr
