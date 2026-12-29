@@ -196,11 +196,17 @@ func (m *Manager) overrideNetworkName() error {
 }
 
 func (m *Manager) loadPrimaryCNIConfigurationData(primaryCNIConfigData interface{}) error {
-	cniConfigData := primaryCNIConfigData.(map[string]interface{})
+	cniConfigData, ok := primaryCNIConfigData.(map[string]interface{})
+	if !ok {
+		return fmt.Errorf("expected a primary CNI configuration object, got %T", primaryCNIConfigData)
+	}
+	if err := m.multusConfig.setCapabilities(cniConfigData); err != nil {
+		return err
+	}
 
 	m.cniConfigData = cniConfigData
 	m.multusConfig.ClusterNetwork = m.primaryCNIConfigPath
-	return m.multusConfig.setCapabilities(cniConfigData)
+	return nil
 }
 
 // GenerateConfig generates a multus configuration from its current state

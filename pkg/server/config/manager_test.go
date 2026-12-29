@@ -101,12 +101,26 @@ var _ = Describe("Configuration Manager", func() {
 		config, err := configManager.GenerateConfig()
 		Expect(err).To(HaveOccurred())
 		Expect(config).To(BeEmpty())
+		Expect(configManager.multusConfig.Capabilities).To(BeEmpty())
 	},
 		Entry("when the file is missing", "", true),
 		Entry("when the file is empty", "", false),
 		Entry("when the JSON is incomplete", "{", false),
+		Entry("when plugins is null", `{"cniVersion":"0.4.0","name":"mycni-name","plugins":null}`, false),
+		Entry("when a capability is not boolean", `{"cniVersion":"0.4.0","type":"mycni","capabilities":{"portMappings":"true"}}`, false),
+		Entry("when a plugin inside a list is null", `{"cniVersion":"0.4.0","plugins":[{"capabilities":{"portMappings":true}},null]}`, false),
 		Entry("when the CNI version is incompatible", `{"cniVersion":"0.3.1","name":"mycni-name","type":"mycni"}`, false),
 	)
+
+	It("Rejects non-object input even for a primary CNI version before CHECK", func() {
+		defer func() {
+			Expect(configManager.configWatcher.Close()).To(Succeed(), "close config watcher")
+		}()
+		configManager.multusConfig.CNIVersion = "0.3.1"
+		Expect(os.WriteFile(defaultCniConfig, []byte("null"), UserRWPermission)).To(Succeed())
+		_, err := configManager.GenerateConfig()
+		Expect(err).To(HaveOccurred())
+	})
 
 	It("Rejects startup without overwriting an existing config when primary config generation fails", func() {
 		defer func() {

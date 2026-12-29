@@ -138,56 +138,62 @@ func (mc *MultusConf) Generate() (string, error) {
 }
 
 func (mc *MultusConf) setCapabilities(cniData interface{}) error {
-	var enabledCapabilities []string
-	var pluginsList []interface{}
 	cniDataMap, ok := cniData.(map[string]interface{})
-	if ok {
-		if pluginsListEntry, ok := cniDataMap[configListCapabilityKey]; ok {
-			pluginsList = pluginsListEntry.([]interface{})
-		}
-	} else {
+	if !ok {
 		return errors.New("couldn't get cni config from delegate")
 	}
-
-	if len(pluginsList) > 0 {
-		for _, pluginData := range pluginsList {
-			enabledCapabilities = append(
-				enabledCapabilities,
-				extractCapabilities(pluginData)...)
+	var plugins []interface{}
+	if raw, found := cniDataMap[configListCapabilityKey]; found {
+		plugins, ok = raw.([]interface{})
+		if !ok {
+			return fmt.Errorf("expected a plugins array, got %T", raw)
 		}
-	} else {
-		enabledCapabilities = extractCapabilities(cniData)
 	}
 
+	if len(plugins) == 0 {
+		plugins = []interface{}{cniData}
+	}
+
+	// Validate the whole list before changing the running configuration.
+	var enabledCapabilities []string
+	for i, plugin := range plugins {
+		capabilities, err := extractCapabilities(plugin)
+		if err != nil {
+			return fmt.Errorf("plugin %d: %w", i, err)
+		}
+		enabledCapabilities = append(enabledCapabilities, capabilities...)
+	}
 	for _, capability := range enabledCapabilities {
 		mc.Capabilities[capability] = true
 	}
 	return nil
 }
 
-func extractCapabilities(capabilitiesInterface interface{}) []string {
-	capabilitiesMap, ok := capabilitiesInterface.(map[string]interface{})
+func extractCapabilities(plugin interface{}) ([]string, error) {
+	config, ok := plugin.(map[string]interface{})
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("expected a plugin object, got %T", plugin)
 	}
-	capabilitiesMapEntry, ok := capabilitiesMap[singleConfigCapabilityKey]
-	if !ok {
-		return nil
+	raw, found := config[singleConfigCapabilityKey]
+	if !found || raw == nil {
+		return nil, nil
 	}
-	capabilities, ok := capabilitiesMapEntry.(map[string]interface{})
+	capabilities, ok := raw.(map[string]interface{})
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("expected a capabilities object, got %T", raw)
 	}
 
 	var enabledCapabilities []string
-	if len(capabilities) > 0 {
-		for capName, isCapabilityEnabled := range capabilities {
-			if isCapabilityEnabled.(bool) {
-				enabledCapabilities = append(enabledCapabilities, capName)
-			}
+	for name, value := range capabilities {
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("expected a boolean for capability %q, got %T", name, value)
+		}
+		if enabled {
+			enabledCapabilities = append(enabledCapabilities, name)
 		}
 	}
-	return enabledCapabilities
+	return enabledCapabilities, nil
 }
 
 func findMasterPlugin(cniConfigDirPath string, remainingTries int) (string, error) {
