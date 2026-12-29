@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -623,18 +624,155 @@ func DelegateDel(exec invoke.Exec, pod *v1.Pod, delegateConf *types.DelegateNetC
 	return err
 }
 
-// delPlugins deletes plugins in reverse order from lastdIdx
-// Uses netRt as base RuntimeConf (coming from NetConf) but merges it
-// with each of the delegates' configuration
-func delPlugins(exec invoke.Exec, pod *v1.Pod, args *skel.CmdArgs, k8sArgs *types.K8sArgs, delegates []*types.DelegateNetConf, lastIdx int, netRt *types.RuntimeConfig, multusNetconf *types.NetConf) error {
-	logging.Debugf("delPlugins: %v, %v, %v, %v, %v, %d, %v", exec, pod, args, k8sArgs, delegates, lastIdx, netRt)
+type delFallback struct {
+	overrideFailed bool
+	// Non-nil only when DEL looked for ADD records after a scratch miss.
+	byInterface map[string]*libcni.NetworkAttachment
+}
+
+func (f delFallback) needsADDRecord(d *types.DelegateNetConf) bool {
+	return d.ResourceName != "" || (f.overrideFailed && d.MasterPlugin)
+}
+
+func needsLinkCleanup(p *cnitypes.PluginConf) bool {
+	return p != nil && (p.Type == "host-device" || p.Type == "vlan")
+}
+
+// The override's network name may be gone. Match its ADD record by interface
+// within this sandbox, without guessing if multiple records match.
+func cachedAttachmentsByInterface(cniDir, containerID string) (map[string]*libcni.NetworkAttachment, error) {
+	if containerID == "" {
+		// libcni treats an empty container ID as a request for all sandboxes.
+		return nil, fmt.Errorf("missing container ID")
+	}
+	attachments, err := libcni.NewCNIConfigWithCacheDir(nil, cniDir, nil).GetCachedAttachments(containerID)
+	if err != nil {
+		return nil, err
+	}
+	saved := make(map[string]*libcni.NetworkAttachment, len(attachments))
+	for _, a := range attachments {
+		if saved[a.IfName] != nil {
+			return nil, fmt.Errorf("multiple ADD records for interface %s", a.IfName)
+		}
+		saved[a.IfName] = a
+	}
+	return saved, nil
+}
+
+// Use a private plugin list so fallback cleanup doesn't alter the delegate.
+func (f delFallback) delUncachedLinks(exec invoke.Exec, d *types.DelegateNetConf, rt *libcni.RuntimeConf, conf *types.NetConf, namedHostDevice bool) error {
+	raw := d.Bytes
+	if namedHostDevice && d.BytesBeforeDeviceInjection != nil {
+		raw = d.BytesBeforeDeviceInjection
+	}
+	var list *libcni.NetworkConfigList
+	if d.ConfListPlugin {
+		var err error
+		list, err = libcni.NetworkConfFromBytes(raw)
+		if err != nil {
+			return fmt.Errorf("loading plugin chain for %s: %w", d.Name, err)
+		}
+		if list.CNIVersion == "" {
+			list.CNIVersion = d.ConfList.CNIVersion
+		}
+	} else {
+		plugin := d.Conf
+		list = &libcni.NetworkConfigList{
+			Name:       plugin.Name,
+			CNIVersion: plugin.CNIVersion,
+			Plugins:    []*libcni.PluginConfig{{Network: &plugin, Bytes: raw}},
+		}
+	}
+
+	for _, p := range list.Plugins {
+		if !namedHostDevice || p.Network.Type != "host-device" {
+			continue
+		}
+		// ADD can mask stale selectors that host-device validates before DEL.
+		var plugin map[string]any
+		if err := json.Unmarshal(p.Bytes, &plugin); err != nil {
+			return fmt.Errorf("reading host-device config for %s: %w", d.Name, err)
+		}
+		types.ClearHostDevicePCI(plugin)
+		var err error
+		p.Bytes, err = json.Marshal(plugin)
+		if err != nil {
+			return fmt.Errorf("encoding host-device config for %s: %w", d.Name, err)
+		}
+	}
+
+	var nonVLAN bool
+	err := ns.WithNetNSPath(rt.NetNS, func(_ ns.NetNS) error {
+		link, err := netlink.LinkByName(rt.IfName)
+		nonVLAN = err == nil && link.Type() != "vlan"
+		return err
+	})
+	missing := stderrors.As(err, &netlink.LinkNotFoundError{}) || stderrors.As(err, &ns.NSPathNotExistErr{})
+	list.Plugins = slices.DeleteFunc(list.Plugins, func(p *libcni.PluginConfig) bool {
+		// VLAN deletes by name. A non-VLAN link belongs elsewhere even if the
+		// override loaded. Without IPAM, VLAN always fails before deletion.
+		skipVLAN := p.Network.Type == "vlan" && (nonVLAN || (f.overrideFailed && p.Network.IPAM.Type == ""))
+		if !needsLinkCleanup(p.Network) || (!missing && !skipVLAN) {
+			return false
+		}
+		// host-device cannot move a missing link and VLAN may have lost its
+		// parent. Run only IPAM with the original plugin's stdin and CNI args.
+		p.Network.Type = p.Network.IPAM.Type
+		return p.Network.Type == ""
+	})
+	if len(list.Plugins) == 0 {
+		return nil
+	}
+	return conflistDel(rt, raw, list, conf, exec)
+}
+
+// delPlugins deletes plugins in reverse order from lastIdx.
+func delPlugins(exec invoke.Exec, pod *v1.Pod, args *skel.CmdArgs, k8sArgs *types.K8sArgs, multusNetconf *types.NetConf, lastIdx int, fallback delFallback) error {
+	logging.Debugf("delPlugins: %v, %v, %v, %v, %v, %d", exec, pod, args, k8sArgs, multusNetconf, lastIdx)
 
 	var errorstrings []string
 	for idx := lastIdx; idx >= 0; idx-- {
-		ifName := getIfname(delegates[idx], args.IfName, idx)
-		rt, cniDeviceInfoPath := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, netRt, delegates[idx])
+		delegate := multusNetconf.Delegates[idx]
+		ifName := getIfname(delegate, args.IfName, idx)
+		rt, cniDeviceInfoPath := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, multusNetconf.RuntimeConfig, delegate)
+		add := fallback.byInterface[ifName]
+		// ADD may reject a device collision before creating any links,
+		// including those on networks without a resource annotation.
+		cleanupLinks := add == nil && fallback.byInterface != nil &&
+			(needsLinkCleanup(&delegate.Conf) || slices.ContainsFunc(delegate.ConfList.Plugins, needsLinkCleanup))
+		namedHostDevice := false
+		if add != nil && fallback.needsADDRecord(delegate) {
+			// An older ADD may have allocated VFs in a different order. Restore
+			// its plugin config and runtime ID together, even if discovery succeeded.
+			var err error
+			delegate, err = types.LoadDelegateNetConf(add.Config, nil, "", "")
+			if err != nil {
+				errorstrings = append(errorstrings, err.Error())
+				continue
+			}
+			rt.CapabilityArgs = add.CapabilityArgs
+			cniDeviceInfoPath, _ = rt.CapabilityArgs["CNIDeviceInfoFile"].(string)
+		} else if cleanupLinks || (delegate.ResourceName != "" && fallback.byInterface != nil) {
+			linkPlugin := k8s.IndependentLinkPlugin(delegate)
+			namedHostDevice = linkPlugin == "host-device"
+			// libcni removes each successful DEL's record. Neither a partial
+			// retry nor a missing override can establish the original VF order.
+			unknownVF := delegate.ResourceName != "" && (fallback.overrideFailed || len(fallback.byInterface) > 0)
+			if unknownVF && linkPlugin == "" {
+				continue
+			}
+			if namedHostDevice || unknownVF {
+				delete(rt.CapabilityArgs, "deviceID")
+			}
+		}
 		// Attempt to delete all but do not error out, instead, collect all errors.
-		if err := DelegateDel(exec, pod, delegates[idx], rt, multusNetconf); err != nil {
+		var err error
+		if cleanupLinks {
+			err = fallback.delUncachedLinks(exec, delegate, rt, multusNetconf, namedHostDevice)
+		} else {
+			err = DelegateDel(exec, pod, delegate, rt, multusNetconf)
+		}
+		if err != nil {
 			errorstrings = append(errorstrings, err.Error())
 		}
 		if cniDeviceInfoPath != "" {
@@ -835,8 +973,6 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 		if err != nil {
 			return nil, cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
 		}
-		// First delegate is always the master plugin
-		n.Delegates[0].MasterPlugin = true
 	}
 
 	_, kc, err := k8s.TryLoadPodDelegates(pod, n, kubeClient, resourceMap)
@@ -884,7 +1020,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 	for idx, delegate := range n.Delegates {
 		ifName := getIfname(delegate, args.IfName, idx)
 		rt, cniDeviceInfoPath := types.CreateCNIRuntimeConf(args, k8sArgs, ifName, n.RuntimeConfig, delegate)
-		if cniDeviceInfoPath != "" && delegate.ResourceName != "" && delegate.DeviceID != "" {
+		if cniDeviceInfoPath != "" && delegate.DeviceAllocated {
 			err = nadutils.CopyDeviceInfoForCNIFromDP(cniDeviceInfoPath, delegate.ResourceName, delegate.DeviceID)
 			// Even if the filename is set, file may not be present. Ignore error,
 			// but log and in the future may need to filter on specific errors.
@@ -902,7 +1038,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 		if err != nil {
 			// If the add failed, tear down all networks we already added
 			// Ignore errors; DEL must be idempotent anyway
-			_ = delPlugins(exec, nil, args, k8sArgs, n.Delegates, idx, n.RuntimeConfig, n)
+			_ = delPlugins(exec, nil, args, k8sArgs, n, idx, delFallback{})
 			return nil, cmdPluginErr(k8sArgs, netName, "error adding container to network %q: %v", netName, err)
 		}
 
@@ -1112,27 +1248,53 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		}
 	}
 
+	var fallback delFallback
+	var secondaryErr error
 	if !useCacheConf {
-		// Fetch delegates again if cache is not exist and pod info can be read
+		// On a cache miss, reconstruct delegates in ADD order to preserve
+		// device assignments. delPlugins reverses the order for cleanup.
 		if os.IsNotExist(err) && pod != nil {
+			var resourceMap map[string]*types.ResourceInfo
+			var defaultErr error
 			if in.ClusterNetwork != "" {
-				_, err = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
-				if err != nil {
-					return cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", err)
+				resourceMap, defaultErr = k8s.GetDefaultNetworks(pod, in, kubeClient, nil)
+				if defaultErr != nil {
+					if len(in.Delegates) == 0 {
+						return cmdErr(k8sArgs, "failed to get clusterNetwork/defaultNetworks: %v", defaultErr)
+					}
+					// A missing override still leaves configured and pod networks to delete.
+					logging.Errorf("Multus: %v", defaultErr)
 				}
-				// First delegate is always the master plugin
-				in.Delegates[0].MasterPlugin = true
 			}
 
-			// Get pod annotation and so on
-			_, _, err := k8s.TryLoadPodDelegates(pod, in, kubeClient, nil)
-			if err != nil {
+			_, _, podErr := k8s.TryLoadPodDelegates(pod, in, kubeClient, resourceMap)
+			if podErr != nil {
 				if len(in.Delegates) == 0 {
-					// No delegate available so send error
-					return cmdErr(k8sArgs, "failed to get delegates: %v", err)
+					return cmdErr(k8sArgs, "failed to get delegates: %v", podErr)
 				}
-				// Get clusterNetwork before, so continue to delete
-				logging.Errorf("Multus: failed to get delegates: %v, but continue to delete clusterNetwork", err)
+				logging.Errorf("Multus: failed to get all delegates: %v, continuing to delete loaded delegates", podErr)
+			}
+			fallback.overrideFailed = stderrors.Is(defaultErr, k8s.ErrDefaultNetworkOverride) || stderrors.Is(podErr, k8s.ErrDefaultNetworkOverride)
+			lookupFailed := stderrors.Is(podErr, k8s.ErrDeviceLookup)
+			checkSecondaries := in.DeviceLookupDeferred && (lookupFailed || errors.IsNotFound(podErr))
+			if checkSecondaries || slices.ContainsFunc(in.Delegates, fallback.needsADDRecord) {
+				fallback.byInterface, err = cachedAttachmentsByInterface(in.CNIDir, args.ContainerID)
+				if err != nil {
+					return cmdErr(k8sArgs, "failed to read ADD records: %v", err)
+				}
+			}
+			if checkSecondaries && len(fallback.byInterface) > 0 {
+				if lookupFailed {
+					// Rebuild the secondary list without allocating so DEL can use the saved devices.
+					_, _, secondaryErr = k8s.TryLoadPodDelegates(pod, in, kubeClient, map[string]*types.ResourceInfo{})
+				} else if _, lookupErr := kubeClient.GetPodResourceMap(pod); lookupErr != nil {
+					// A missing NAD can mask the lookup skipped for the replaced cluster.
+					// Preserve the retry only while device discovery is unavailable.
+					secondaryErr = stderrors.Join(podErr, lookupErr)
+				}
+			} else if checkSecondaries && lookupFailed {
+				// Without ADD records, DEL must retry discovery after cleaning up the loaded networks.
+				secondaryErr = podErr
 			}
 		} else {
 			// The options to continue with a delete have been exhausted (cachefile + API query didn't work)
@@ -1169,7 +1331,10 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		}
 	}
 
-	e := delPlugins(exec, pod, args, k8sArgs, in.Delegates, len(in.Delegates)-1, in.RuntimeConfig, in)
+	e := delPlugins(exec, pod, args, k8sArgs, in, len(in.Delegates)-1, fallback)
+	if secondaryErr != nil {
+		return stderrors.Join(fmt.Errorf("failed to resolve secondary delegates: %w", secondaryErr), e)
+	}
 
 	// Enable Option only delegate plugin delete success to delete cache file
 	// CNI Runtime maybe return an error to block sandbox cleanup a while initiative,
@@ -1218,8 +1383,6 @@ func CmdStatus(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo)
 		if err != nil {
 			return cmdErr(nil, "failed to get clusterNetwork: %v", err)
 		}
-		// First delegate is always the master plugin
-		n.Delegates[0].MasterPlugin = true
 	}
 
 	// invoke delegate's STATUS command
@@ -1274,8 +1437,6 @@ func CmdGC(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) err
 		if err != nil {
 			return cmdErr(nil, "failed to get clusterNetwork: %v", err)
 		}
-		// First delegate is always the master plugin
-		n.Delegates[0].MasterPlugin = true
 	}
 
 	// invoke delegate's GC command

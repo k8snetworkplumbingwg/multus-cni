@@ -20,19 +20,30 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 
+	"github.com/containernetworking/cni/libcni"
 	"github.com/containernetworking/cni/pkg/skel"
 	cni040 "github.com/containernetworking/cni/pkg/types/040"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
+	"github.com/vishvananda/netlink"
 	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/logging"
 	testhelpers "gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/testing"
+	"gopkg.in/k8snetworkplumbingwg/multus-cni.v4/pkg/types"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+type deviceInfoResourceClientFunc func(*v1.Pod) (map[string]*types.ResourceInfo, error)
+
+func (f deviceInfoResourceClientFunc) GetPodResourceMap(pod *v1.Pod) (map[string]*types.ResourceInfo, error) {
+	return f(pod)
+}
 
 var _ = Describe("multus operations cniVersion 0.3.1 config", func() {
 	var testNS ns.NetNS
@@ -1423,6 +1434,397 @@ var _ = Describe("multus operations cniVersion 0.4.0 config", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(fExec.delIndex).To(Equal(len(fExec.plugins)))
 	})
+
+	DescribeTable("preserves ADD device IDs on DEL", func(removeScratch, removeOverride, failLookup bool) {
+		pod := testhelpers.NewFakePod("testpod", "secondary", "override@uplink0")
+		client := NewFakeClientInfo()
+		_, err := client.AddPod(pod)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Each discovery starts at VF zero, including on an uncached DEL.
+		devices := []string{"0000:01:00.1", "0000:01:00.2", "0000:01:00.3"}
+		lookups := 0
+		client.GetResourceClient = func() (types.ResourceClient, error) {
+			return deviceInfoResourceClientFunc(func(*v1.Pod) (map[string]*types.ResourceInfo, error) {
+				lookups++
+				return map[string]*types.ResourceInfo{"intel.com/sriov": {DeviceIDs: devices}}, nil
+			}), nil
+		}
+		fExec := newFakeExec()
+		for i, name := range []string{"override", "automatic", "secondary", "cluster"} {
+			fields := fmt.Sprintf(`"name":%q,"type":"host-device","cniVersion":"0.4.0","capabilities":{"deviceID":true}`, name)
+			_, err := client.AddNetAttachDef(testhelpers.NewFakeNetAttachDefAnnotation(pod.Namespace, name, "{"+fields+"}"))
+			Expect(err).NotTo(HaveOccurred())
+			if name == "cluster" {
+				continue
+			}
+			// The fake executor checks the same selectors on ADD and DEL.
+			expected := fmt.Sprintf(`{%s,"deviceID":%[2]q,"pciBusID":%[2]q,"runtimeConfig":{"deviceID":%[2]q}}`, fields, devices[i])
+			fExec.addPlugin040(nil, []string{"uplink0", "net1", "net2"}[i], expected, &cni040.Result{CNIVersion: "0.4.0"}, nil)
+		}
+		// Device-info paths include the container ID and may be shared with other tests.
+		args := &skel.CmdArgs{
+			ContainerID: filepath.Base(tmpDir), Netns: testNS.Path(), IfName: "eth0",
+			Args: fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", pod.Name, pod.Namespace),
+			StdinData: []byte(fmt.Sprintf(`{"name":"multus","type":"multus","cniVersion":"0.4.0",
+				"clusterNetwork":"cluster","defaultNetworks":["automatic"],"runtimeConfig":{"deviceID":%q},
+				"multusNamespace":%q,"cniDir":%q,"confDir":%q}`, devices[1], pod.Namespace, tmpDir, tmpDir)),
+		}
+		_, err = CmdAdd(args, fExec, client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fExec.addIndex).To(Equal(3))
+		Expect(lookups).To(Equal(1))
+		if removeScratch {
+			Expect(os.Remove(filepath.Join(tmpDir, args.ContainerID))).To(Succeed())
+		}
+		if removeOverride {
+			Expect(client.NetClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(pod.Namespace).
+				Delete(context.TODO(), "override", metav1.DeleteOptions{})).To(Succeed())
+		}
+		if failLookup {
+			getClient := client.GetResourceClient
+			client.GetResourceClient = func() (types.ResourceClient, error) { return nil, fmt.Errorf("kubelet unavailable") }
+			Expect(CmdDel(args, fExec, client)).To(MatchError(ContainSubstring("kubelet unavailable")))
+			Expect(fExec.delIndex).To(BeZero(), "never send a substitute network to DEL on lookup failure")
+			client.GetResourceClient = getClient
+			// Simulate an upgrade where the configured default now gets VF1 instead of VF2.
+			devices = []string{devices[2], devices[0], devices[1]}
+		}
+		if removeOverride || failLookup {
+			// The other interfaces succeed and libcni removes their ADD records.
+			fExec.plugins["uplink0"].err = fmt.Errorf("temporary DEL failure")
+			Expect(CmdDel(args, fExec, client)).To(MatchError(ContainSubstring("temporary DEL failure")))
+			Expect(fExec.delIndex).To(Equal(3))
+			if failLookup {
+				Expect(lookups).To(Equal(2), "share one fresh device map across all DEL delegates")
+			}
+			fExec.plugins["uplink0"].err = nil
+			fExec.delIndex = 0
+			Expect(CmdDel(args, fExec, client)).To(Succeed())
+			Expect(fExec.delIndex).To(Equal(1), "retry only the failed device interface")
+			if removeOverride {
+				Expect(CmdDel(args, fExec, client)).To(Succeed())
+				Expect(fExec.delIndex).To(Equal(1), "a completed DEL must not need a device selector")
+				Expect(lookups).To(Equal(1), "do not reallocate the missing override's VF")
+			}
+			return
+		}
+		if removeScratch {
+			// Exercise allocation order even when libcni cannot supply the ADD config.
+			Expect(os.RemoveAll(filepath.Join(tmpDir, "results"))).To(Succeed())
+			// The fake ADD never created the links that DEL would find.
+			for _, name := range []string{"uplink0", "net1", "net2"} {
+				Expect(testNS.Do(func(ns.NetNS) error {
+					return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}})
+				})).To(Succeed())
+			}
+		}
+		Expect(CmdDel(args, fExec, client)).To(Succeed())
+		Expect(fExec.delIndex).To(Equal(fExec.addIndex))
+		if removeScratch {
+			Expect(lookups).To(Equal(2), "share one fresh device map across all DEL delegates")
+		} else {
+			Expect(lookups).To(Equal(1), "do not reallocate cached devices")
+		}
+	},
+		Entry("from scratch", false, false, false),
+		Entry("when reconstructing the override, configured default and secondary", true, false, false),
+		Entry("on partial and repeated DEL when the override NAD disappeared", true, true, false),
+		Entry("on partial DEL when the override remains and rediscovery changes device order", true, false, true),
+	)
+
+	DescribeTable("handles failed device discovery on DEL after a bridge override", func(missingNAD string, removeRecords bool) {
+		pod := testhelpers.NewFakePod("testpod", "secondary,later", "override")
+		client := NewFakeClientInfo()
+		_, err := client.AddPod(pod)
+		Expect(err).NotTo(HaveOccurred())
+		const bridge = `{"name":"override","type":"bridge","cniVersion":"0.4.0"}`
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef(pod.Namespace, "override", bridge))
+		Expect(err).NotTo(HaveOccurred())
+		const later = `{"name":"later","type":"bridge","cniVersion":"0.4.0"}`
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef(pod.Namespace, "later", later))
+		Expect(err).NotTo(HaveOccurred())
+		for _, name := range []string{"cluster", "secondary"} {
+			config := fmt.Sprintf(`{"name":%q,"type":"host-device","cniVersion":"0.4.0"}`, name)
+			_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDefAnnotation(pod.Namespace, name, config))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		client.GetResourceClient = func() (types.ResourceClient, error) {
+			return deviceInfoResourceClientFunc(func(*v1.Pod) (map[string]*types.ResourceInfo, error) {
+				return map[string]*types.ResourceInfo{"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1"}}}, nil
+			}), nil
+		}
+		args := &skel.CmdArgs{
+			ContainerID: filepath.Base(tmpDir), Netns: testNS.Path(), IfName: "eth0",
+			Args: fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", pod.Name, pod.Namespace),
+			StdinData: []byte(fmt.Sprintf(`{"name":"multus","type":"multus","cniVersion":"0.4.0",
+				"clusterNetwork":"cluster","multusNamespace":%q,"cniDir":%q,"confDir":%q}`, pod.Namespace, tmpDir, tmpDir)),
+		}
+		fExec := newFakeExec()
+		result := &cni040.Result{CNIVersion: "0.4.0"}
+		fExec.addPlugin040(nil, "eth0", bridge, result, nil)
+		fExec.addPlugin040(nil, "net1", `{"name":"secondary","type":"host-device","cniVersion":"0.4.0",
+			"deviceID":"0000:01:00.1","pciBusID":"0000:01:00.1"}`, result, nil)
+		fExec.addPlugin040(nil, "net2", later, result, nil)
+		_, err = CmdAdd(args, fExec, client)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.Remove(filepath.Join(tmpDir, args.ContainerID))).To(Succeed())
+
+		getClient := client.GetResourceClient
+		client.GetResourceClient = func() (types.ResourceClient, error) { return nil, fmt.Errorf("kubelet unavailable") }
+		if removeRecords {
+			Expect(os.RemoveAll(filepath.Join(tmpDir, "results"))).To(Succeed())
+			Expect(CmdDel(args, fExec, client)).To(MatchError(ContainSubstring("kubelet unavailable")))
+			Expect(fExec.delIndex).To(Equal(1), "DEL must still run for the loaded bridge override")
+			return
+		}
+		if missingNAD != "" {
+			Expect(client.NetClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(pod.Namespace).
+				Delete(context.TODO(), missingNAD, metav1.DeleteOptions{})).To(Succeed())
+		}
+		delErr := CmdDel(args, fExec, client)
+		remaining, err := cachedAttachmentsByInterface(tmpDir, args.ContainerID)
+		Expect(err).NotTo(HaveOccurred())
+		if missingNAD != "" {
+			Expect(delErr).To(MatchError(ContainSubstring("cannot find a network-attachment-definition (" + missingNAD + ")")))
+			if missingNAD == "secondary" {
+				Expect(delErr).To(MatchError(ContainSubstring("kubelet unavailable")))
+			}
+			Expect(fExec.delIndex).To(Equal(1))
+			Expect(remaining).NotTo(HaveKey("eth0"), "DEL must still remove the loaded override")
+			lookups := 0
+			client.GetResourceClient = func() (types.ResourceClient, error) {
+				lookups++
+				return getClient()
+			}
+			Expect(CmdDel(args, fExec, client)).To(Succeed(), "a missing NAD alone must not force a retry")
+			Expect(lookups).To(Equal(1), "check discovery once, regardless of the missing NAD's position")
+			return
+		}
+		Expect(delErr).NotTo(HaveOccurred())
+		Expect(fExec.delIndex).To(Equal(3), "DEL must include the secondary with its original VF")
+		Expect(remaining).To(BeEmpty(), "no ADD record should survive a successful DEL")
+	},
+		Entry("uses the secondary ADD record", "", false),
+		Entry("preserves the retry when no ADD records survive", "", true),
+		Entry("deletes the override before reporting a missing secondary NAD", "later", false),
+		Entry("preserves the retry when the first NAD is missing before discovery", "secondary", false),
+	)
+
+	It("allows repeated DEL after a device collision rejected ADD", func() {
+		pod := testhelpers.NewFakePod("testpod", "secondary,child", "override")
+		client := NewFakeClientInfo()
+		_, err := client.AddPod(pod)
+		Expect(err).NotTo(HaveOccurred())
+		client.GetResourceClient = func() (types.ResourceClient, error) {
+			return deviceInfoResourceClientFunc(func(*v1.Pod) (map[string]*types.ResourceInfo, error) {
+				return map[string]*types.ResourceInfo{"intel.com/sriov": {DeviceIDs: []string{"0000:01:00.1", "0000:01:00.2"}}}, nil
+			}), nil
+		}
+		for _, name := range []string{"cluster", "automatic"} {
+			_, err := client.AddNetAttachDef(testhelpers.NewFakeNetAttachDefAnnotation(pod.Namespace, name,
+				fmt.Sprintf(`{"name":%q,"type":"host-device","cniVersion":"0.4.0"}`, name)))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		const bridge = `{"name":"override","type":"bridge","cniVersion":"0.4.0"}`
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef(pod.Namespace, "override", bridge))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef(pod.Namespace, "secondary",
+			`{"name":"secondary","type":"host-device","cniVersion":"0.4.0","pciBusID":"0000:01:00.1"}`))
+		Expect(err).NotTo(HaveOccurred())
+		const child = `{"name":"child","type":"vlan","cniVersion":"0.4.0","master":"eth0",
+			"linkInContainer":true,"vlanId":54,"ipam":{"type":"host-local","subnet":"192.0.2.0/24"}}`
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef(pod.Namespace, "child", child))
+		Expect(err).NotTo(HaveOccurred())
+		args := &skel.CmdArgs{
+			ContainerID: filepath.Base(tmpDir), Netns: testNS.Path(), IfName: "eth0",
+			Args: fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", pod.Name, pod.Namespace),
+			StdinData: []byte(fmt.Sprintf(`{"name":"multus","type":"multus","cniVersion":"0.4.0",
+				"clusterNetwork":"cluster","defaultNetworks":["automatic"],
+				"multusNamespace":%q,"cniDir":%q,"confDir":%q}`, pod.Namespace, tmpDir, tmpDir)),
+		}
+		fExec := newFakeExec()
+		fExec.addPlugin040(nil, "eth0", bridge, nil, nil)
+		for _, name := range []string{"net1", "net2"} {
+			fExec.addPlugin040(nil, name, "", nil, fmt.Errorf("host-device cannot move missing link %s", name))
+		}
+		fExec.addPlugin040(nil, "net3", child, nil, nil)
+		fExec.plugins["net3"].expectedBinary = "host-local"
+		_, err = CmdAdd(args, fExec, client)
+		Expect(err).To(MatchError(ContainSubstring("already allocated")))
+		Expect(fExec.addIndex).To(BeZero())
+
+		// The override loaded, but ADD never created eth0 or the VLAN at net3.
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "net3"}}
+		Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkAdd(link) })).To(Succeed())
+		defer func() {
+			Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkDel(link) })).To(Succeed())
+		}()
+		for range 2 {
+			fExec.delIndex = 0
+			Expect(CmdDel(args, fExec, client)).To(Succeed())
+			Expect(fExec.delIndex).To(Equal(2), "only the bridge and VLAN IPAM should run")
+		}
+	})
+
+	DescribeTable("cleans up an uncached host-device link", func(chained, withIPAM bool, deviceID, staticSelector string) {
+		const network = `"name":"named","cniVersion":"0.4.0"`
+		fields := `"type":"host-device","device":"eth1"`
+		resourceName, sibling := "vendor/vf", ""
+		if staticSelector != "" {
+			// The unannotated host-device still needs cleanup after VLAN filtering.
+			resourceName = ""
+			fields = `"type":"host-device",` + staticSelector
+			sibling = `,{"type":"vlan","master":"eth1","vlanId":54}`
+		}
+		if withIPAM {
+			fields += `,"ipam":{"type":"host-local","subnet":"192.0.2.0/24"}`
+		}
+		expectedFields := fields
+		if resourceName != "" {
+			fields += `,"capabilities":{"deviceID":true,"ips":true}`
+			expectedFields += `,"capabilities":{"ips":true}`
+		}
+		if withIPAM && resourceName != "" {
+			// ADD's allocation masked the stale selectors, but DEL still needs IPAM.
+			expectedFields += `,"runtimeConfig":{"other":"keep"}`
+			fields += `,"pciBusID":"0000:99:00.1","runtimeConfig":{"deviceID":"stale","other":"keep"}`
+		}
+		config := `{` + network + `,` + fields + `}`
+		if chained {
+			config = `{` + network + `,"plugins":[{` + fields + `}` + sibling + `]}`
+		}
+		cniArgs := map[string]interface{}{"example": "value"}
+		net := &types.NetworkSelectionElement{InterfaceRequest: "net1", CNIArgs: &cniArgs}
+		delegate, err := types.LoadDelegateNetConf([]byte(config), net, deviceID, resourceName)
+		Expect(err).NotTo(HaveOccurred())
+		delegate.ResourceName, delegate.DeviceAllocated = resourceName, deviceID != ""
+		conf := types.GetDefaultNetConf()
+		conf.CNIDir, conf.Delegates = tmpDir, []*types.DelegateNetConf{delegate}
+		args := &skel.CmdArgs{ContainerID: "retry", Netns: testNS.Path()}
+		fExec := newFakeExec()
+		// A newly assigned PCI address could point at a VFIO device and suppress link removal.
+		expected := `{` + network + `,` + expectedFields + `,"args":{"cni":{"example":"value"}}}`
+		fExec.addPlugin040([]string{"CNI_CONTAINERID=retry"}, "net1", expected, nil, nil)
+		fExec.plugins["net1"].expectedBinary = "host-device"
+		fallback := delFallback{overrideFailed: resourceName == "", byInterface: map[string]*libcni.NetworkAttachment{}}
+		if !fallback.overrideFailed {
+			// A sibling's ADD record survives the first DEL.
+			fallback.byInterface["eth0"] = &libcni.NetworkAttachment{}
+		}
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "net1"}}
+		Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkAdd(link) })).To(Succeed())
+		Expect(delPlugins(fExec, nil, args, &types.K8sArgs{}, conf, 0, fallback)).To(Succeed())
+		Expect(fExec.delIndex).To(Equal(1))
+
+		// The fake executor doesn't move the link back like host-device does.
+		Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkDel(link) })).To(Succeed())
+		fExec.delIndex = 0
+		if !withIPAM {
+			Expect(delPlugins(fExec, nil, args, &types.K8sArgs{}, conf, 0, fallback)).To(Succeed())
+			Expect(fExec.delIndex).To(BeZero())
+			return
+		}
+
+		// The link may have disappeared before its address was released.
+		fExec.plugins["net1"].expectedBinary = "host-local"
+		fExec.plugins["net1"].err = fmt.Errorf("IPAM unavailable")
+		Expect(delPlugins(fExec, nil, args, &types.K8sArgs{}, conf, 0, fallback)).To(MatchError(ContainSubstring("IPAM unavailable")))
+		fExec.plugins["net1"].err = nil
+		fExec.delIndex = 0
+		Expect(delPlugins(fExec, nil, args, &types.K8sArgs{}, conf, 0, fallback)).To(Succeed())
+		Expect(fExec.delIndex).To(Equal(1))
+	},
+		Entry("without using a rediscovered VF", false, false, "0000:01:00.1", ""),
+		Entry("with IPAM and no VF allocation", false, true, "", ""),
+		Entry("with IPAM and a rediscovered VF in a conflist", true, true, "0000:01:00.1", ""),
+		Entry("with a named device in an unannotated chain", true, true, "", `"device":"eth1"`),
+		Entry("with a PCI device in an unannotated chain", true, true, "", `"pciBusID":"0000:01:00.1"`),
+		Entry("with an unannotated PCI device and no IPAM", false, false, "", `"pciBusID":"0000:01:00.1"`),
+	)
+
+	DescribeTable("handles default network errors when reconstructing delegates without a cache", func(clusterNetwork, override, masterIf, expectedError string, wantDeleted int) {
+		pod := testhelpers.NewFakePod("testpod", "kube-system/secondary,kube-system/no-ipam,kube-system/chain,kube-system/child", override)
+		client := NewFakeClientInfo()
+		_, err := client.AddPod(pod)
+		Expect(err).NotTo(HaveOccurred(), "create the pod with default-network annotation %q", override)
+
+		fExec := newFakeExec()
+		// A resource annotation alone does not mean DEL needs an allocated VF.
+		for i, net := range []struct {
+			name, fields string
+			skipDEL      bool
+		}{
+			{"automatic", `"type":"host-device"`, true},
+			{"bridge", `"type":"bridge"`, false},
+			{"macvlan", `"type":"macvlan","master":"eth1"`, false},
+			{"ipvlan", `"type":"ipvlan","master":"eth1"`, false},
+			{"vlan", `"type":"vlan","master":"eth1","vlanId":51,"ipam":{"type":"host-local","subnet":"192.0.2.0/24"}`, false},
+			{"named", `"type":"host-device","device":"eth1"`, true},
+			{"mac", `"type":"host-device","hwaddr":"02:00:00:00:00:01"`, true},
+			{"path", `"type":"host-device","kernelpath":"/sys/devices/pci0000:00/0000:00:01.0"`, true},
+			{"secondary", `"type":"host-device"`, true},
+			{"no-ipam", `"type":"vlan","master":"eth1","vlanId":52`, true},
+			{"chain", `"plugins":[{"type":"bridge"},{"type":"vlan","master":"eth1","vlanId":53}]`, false},
+			{"child", `"type":"vlan","master":"eth0","linkInContainer":true,"vlanId":54,"ipam":{"type":"host-local","subnet":"192.0.2.0/24"}`, false},
+		} {
+			config := fmt.Sprintf(`{"name":%q,"cniVersion":"0.4.0",%s}`, net.name, net.fields)
+			nad := testhelpers.NewFakeNetAttachDefAnnotation("kube-system", net.name, config)
+			if net.name == "chain" || net.name == "child" {
+				nad.Annotations = nil
+			}
+			if net.name == "chain" {
+				// The invalid VLAN must not prevent the bridge's DEL.
+				config = `{"name":"chain","cniVersion":"0.4.0","type":"bridge"}`
+			}
+			_, err = client.AddNetAttachDef(nad)
+			Expect(err).NotTo(HaveOccurred(), "create NAD %s", net.name)
+			var delErr error
+			if net.skipDEL {
+				delErr = fmt.Errorf("unexpected DEL for %s without an ADD record", net.name)
+				config = ""
+			}
+			ifName := fmt.Sprintf("net%d", i+1)
+			fExec.addPlugin040(nil, ifName, config, nil, delErr)
+			if net.name == "child" {
+				// The name is occupied, but VLAN would fail looking up eth0 before IPAM.
+				link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: ifName}}
+				Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkAdd(link) })).To(Succeed())
+				defer func() {
+					Expect(testNS.Do(func(ns.NetNS) error { return netlink.LinkDel(link) })).To(Succeed())
+				}()
+			}
+			if net.name == "child" || net.name == "vlan" {
+				fExec.plugins[ifName].expectedBinary = "host-local"
+			}
+		}
+		const cluster = `{"name":"cluster","type":"bridge","cniVersion":"0.4.0"}`
+		_, err = client.AddNetAttachDef(testhelpers.NewFakeNetAttachDef("kube-system", "cluster", cluster))
+		Expect(err).NotTo(HaveOccurred())
+		fExec.addPlugin040(nil, masterIf, cluster, &cni040.Result{CNIVersion: "0.4.0"}, nil)
+		args := &skel.CmdArgs{
+			ContainerID: "missing-override", Netns: testNS.Path(), IfName: "eth0",
+			Args: fmt.Sprintf("K8S_POD_NAME=%s;K8S_POD_NAMESPACE=%s", pod.Name, pod.Namespace),
+			StdinData: []byte(fmt.Sprintf(`{"name":"multus","type":"multus","cniVersion":"0.4.0","clusterNetwork":%q,
+				"defaultNetworks":["automatic","bridge","macvlan","ipvlan","vlan","named","mac","path"],
+				"multusNamespace":"kube-system","cniDir":%q,"confDir":%q}`, clusterNetwork, tmpDir, tmpDir)),
+		}
+
+		_, err = CmdAdd(args, fExec, client)
+		Expect(err).To(MatchError(ContainSubstring(expectedError)), "ADD must reject the invalid default network")
+		Expect(fExec.addIndex).To(BeZero(), "ADD must fail before running delegates")
+		err = CmdDel(args, fExec, client)
+		if wantDeleted > 0 {
+			Expect(err).NotTo(HaveOccurred(), "DEL must clean up the available configured networks")
+		} else {
+			Expect(err).To(MatchError(ContainSubstring(expectedError)), "DEL must report the missing cluster network")
+		}
+		Expect(fExec.delIndex).To(Equal(wantDeleted), "DEL must invoke only reconstructed delegates")
+	},
+		Entry("skips host-device when the missing override prevented ADD", "cluster", "missing@uplink0", "uplink0", "cannot find a network-attachment-definition (missing)", 7),
+		Entry("rejects an empty override list and deletes independent networks", "cluster", "[]", "eth0", "no default network is specified", 7),
+		Entry("fails DEL when the configured cluster network is missing", "absent", "missing", "eth0", "failed to get clusterNetwork absent", 0),
+	)
 
 	It("Delete pod without cache", func() {
 		tmpCNIDir := tmpDir + "/cniData"

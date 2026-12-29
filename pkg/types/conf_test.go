@@ -414,6 +414,27 @@ var _ = Describe("config operations", func() {
 		}
 	})
 
+	DescribeTable("keeps a named host-device out of DPDK mode", func(selector string) {
+		host := `{"type":"host-device",` + selector + `,"pciBusID":"stale",
+			"capabilities":{"deviceID":true,"ips":true},"runtimeConfig":{"deviceID":"stale","other":"keep"}}`
+		want := `{"type":"host-device",` + selector + `,
+			"capabilities":{"ips":true},"runtimeConfig":{"other":"keep"}}`
+		d, err := LoadDelegateNetConf([]byte(host), nil, "vf0", "vendor/vf")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(d.Bytes).To(MatchJSON(want))
+
+		// Only the named plugin should opt out of the chain's runtime device ID.
+		chain := `{"plugins":[` + host + `,{"type":"other","capabilities":{"deviceID":true}}]}`
+		d, err = LoadDelegateNetConf([]byte(chain), nil, "vf0", "vendor/vf")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(d.Bytes).To(MatchJSON(`{"plugins":[` + want + `,
+			{"type":"other","capabilities":{"deviceID":true},"deviceID":"vf0","pciBusID":"vf0"}]}`))
+	},
+		Entry("by name", `"device":"eth1"`),
+		Entry("by MAC", `"hwaddr":"02:00:00:00:00:02"`),
+		Entry("by kernel path", `"kernelpath":"/sys/devices/pci0000:00/0000:01:00.2"`),
+	)
+
 	It("assigns pciBusID in delegated conf", func() {
 		conf := `{
     "name": "second-network",
@@ -593,6 +614,16 @@ var _ = Describe("config operations", func() {
 		err = json.Unmarshal(delegateNetConf.Bytes, bridgeConflist)
 		Expect(bridgeConflist.Plugins[0].Args.CNI["args1"]).To(Equal("val1"))
 	})
+
+	DescribeTable("rejects malformed config when injecting CNI arguments and a device ID", func(conf, wantErr string) {
+		net := &NetworkSelectionElement{CNIArgs: &map[string]interface{}{"example": "value"}}
+		_, err := LoadDelegateNetConf([]byte(conf), net, "0000:01:00.1", "vendor/vf")
+		Expect(err).To(MatchError(ContainSubstring(wantErr)))
+	},
+		Entry("null plugin", `{"plugins":[{"type":"host-device"},null]}`, "plugin #1"),
+		Entry("null args before a null plugin", `{"plugins":[{"type":"host-device","args":null},null]}`, "plugin #0: args must be an object"),
+		Entry("invalid nested args", `{"type":"host-device","args":{"cni":42}}`, "args.cni must be an object"),
+	)
 
 	It("creates a valid CNI runtime config", func() {
 		args := &skel.CmdArgs{
@@ -832,6 +863,15 @@ var _ = Describe("config operations", func() {
 		Expect(runtimeConf.InfinibandGUID).To(Equal(""))
 		// The original RuntimeConfig must have not been overwritten
 		Expect(origRuntimeConfig).To(Equal(RuntimeConfig{}))
+	})
+
+	It("keeps the inherited master device ID when reading pre-upgrade scratch", func() {
+		// Older ADDs stored the pool ID but passed the inherited ID to host-device.
+		var delegate DelegateNetConf
+		Expect(json.Unmarshal([]byte(`{"resourceName":"vendor/vf","deviceID":"vf0"}`), &delegate)).To(Succeed())
+		delegate.MasterPlugin = true
+		rc := mergeCNIRuntimeConfig(&RuntimeConfig{DeviceID: "vf1"}, &delegate)
+		Expect(rc.DeviceID).To(Equal("vf1"))
 	})
 
 	It("test mergeCNIRuntimeConfig with delegate plugin", func() {
@@ -1103,6 +1143,12 @@ var _ = Describe("config operations", func() {
 
 		Expect(delegate.CNINetworkConfigList.Plugins).To(HaveLen(2))
 		Expect(string(delegate.CNINetworkConfigList.Plugins[1].Bytes)).To(ContainSubstring("bandwidth"))
+
+		Expect(PrepareDelegateForCache(delegate)).To(Succeed())
+		cached, err := libcni.NetworkConfFromBytes(delegate.CNINetworkConfigList.Bytes)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cached.Plugins).To(HaveLen(2))
+		Expect(cached.Plugins[1].Bytes).To(MatchJSON(appended.Bytes))
 	})
 
 	It("LoadDelegateNetConfFromConfList populates CNINetworkConfigList for fast path", func() {

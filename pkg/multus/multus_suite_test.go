@@ -45,6 +45,7 @@ func TestMultus(t *testing.T) {
 }
 
 type fakePlugin struct {
+	expectedBinary string
 	expectedEnv    []string
 	expectedConf   string
 	expectedIfname string
@@ -204,6 +205,9 @@ func (f *fakeExec) ExecPlugin(_ context.Context, pluginPath string, stdinData []
 	err = enc.Encode(&m)
 	Expect(err).NotTo(HaveOccurred())
 
+	if plugin.expectedBinary != "" {
+		Expect(filepath.Base(pluginPath)).To(Equal(plugin.expectedBinary))
+	}
 	if plugin.expectedConf != "" {
 		Expect(writer).To(MatchJSON(plugin.expectedConf))
 	}

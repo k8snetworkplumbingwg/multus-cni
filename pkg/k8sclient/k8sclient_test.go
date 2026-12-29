@@ -40,6 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -69,13 +70,19 @@ func (*fakeEmptyResourceClient) GetPodResourceMap(*v1.Pod) (map[string]*types.Re
 // simulating what the kubelet returns for device-plugin (non-DRA) allocations.
 type fakeResourceClient struct {
 	resourceMap map[string]*types.ResourceInfo
+	lookups     int
+	firstErr    error
 }
 
 func (f *fakeResourceClient) GetPodResourceMap(*v1.Pod) (map[string]*types.ResourceInfo, error) {
+	f.lookups++
 	result := make(map[string]*types.ResourceInfo)
 	for k, v := range f.resourceMap {
 		cp := &types.ResourceInfo{DeviceIDs: append([]string(nil), v.DeviceIDs...)}
 		result[k] = cp
+	}
+	if f.lookups == 1 {
+		return result, f.firstErr
 	}
 	return result, nil
 }
@@ -658,7 +665,7 @@ var _ = Describe("k8sclient operations", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	It("overwrite cluster network when Pod annotation is set", func() {
+	It("resolves the pod override while loading the cluster network", func() {
 		fakePod := testutils.NewFakePod(fakePodName, "", "net1")
 		conf := `{
 			"name":"node-cni-network",
@@ -668,32 +675,412 @@ var _ = Describe("k8sclient operations", func() {
 			"kubeconfig":"/etc/kubernetes/node-kubeconfig.yaml"
 		}`
 		netConf, err := types.LoadNetConf([]byte(conf))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).NotTo(HaveOccurred(), "load the net2 cluster configuration")
 
 		clientInfo := NewFakeClientInfo()
-		_, err = clientInfo.AddPod(fakePod)
-		Expect(err).NotTo(HaveOccurred())
-		_, err = clientInfo.AddNetAttachDef(
-			testutils.NewFakeNetAttachDef("kube-system", "net1", "{\"type\": \"mynet1\"}"))
-		Expect(err).NotTo(HaveOccurred())
-		_, err = clientInfo.AddNetAttachDef(
-			testutils.NewFakeNetAttachDef("kube-system", "net2", "{\"type\": \"mynet2\"}"))
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = GetK8sArgs(args)
-		Expect(err).NotTo(HaveOccurred())
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "net1", `{"type":"mynet1"}`))
+		Expect(err).NotTo(HaveOccurred(), "create the net1 override")
+		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "net2", `{"type":"mynet2"}`))
+		Expect(err).NotTo(HaveOccurred(), "create the net2 cluster network")
 
 		_, err = GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(len(netConf.Delegates)).To(Equal(1))
-		Expect(netConf.Delegates[0].Conf.Name).To(Equal("net2"))
-		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet2"))
+		Expect(err).NotTo(HaveOccurred(), "resolve the override in multusNamespace")
+		Expect(netConf.Delegates).To(HaveLen(1), "replace the cluster network in place")
+		Expect(netConf.Delegates[0].Conf.Name).To(Equal("net1"), "select the pod override")
+		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet1"), "use the override's plugin")
+	})
 
-		numK8sDelegates, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, nil)
+	DescribeTable("rejects an invalid default-network override", func(annotation, wantErr string) {
+		pod := testutils.NewFakePod(fakePodName, "", annotation)
+		conf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred(), "load the inline network before applying %q", annotation)
+		_, _, err = TryLoadPodDelegates(pod, conf, NewFakeClientInfo(), nil)
+		Expect(err).To(MatchError(ContainSubstring(wantErr)), "reject default network selection %q", annotation)
+	},
+		Entry("with no selection", "[]", "no default network"),
+		Entry("with a null selection", "[null]", "null"),
+	)
+
+	useResourceClient := func(c *ClientInfo, pool map[string]*types.ResourceInfo) *fakeResourceClient {
+		client := &fakeResourceClient{resourceMap: pool}
+		c.GetResourceClient = func() (types.ResourceClient, error) {
+			return client, nil
+		}
+		return client
+	}
+
+	devicePool := func(devices ...string) map[string]*types.ResourceInfo {
+		return map[string]*types.ResourceInfo{"intel.com/sriov": {DeviceIDs: devices}}
+	}
+
+	addResourceNetwork := func(client *ClientInfo, namespace, name, config string) {
+		GinkgoHelper()
+		_, err := client.AddNetAttachDef(testutils.NewFakeNetAttachDefAnnotation(namespace, name, config))
+		Expect(err).NotTo(HaveOccurred(), "create resource-backed NAD %s/%s", namespace, name)
+	}
+
+	const vf1, vf2, vf3 = "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"
+	newAllocationClient := func(secondaryDeviceID bool) *ClientInfo {
+		GinkgoHelper()
+		client := NewFakeClientInfo()
+		for _, name := range []string{"cluster", "primary", "automatic"} {
+			addResourceNetwork(client, "kube-system", name, fmt.Sprintf(`{"name":%q,"type":"host-device","capabilities":{"deviceID":true}}`, name))
+		}
+		addResourceNetwork(client, "test", "secondary", fmt.Sprintf(`{"name":"secondary","type":"host-device","capabilities":{"deviceID":%t}}`, secondaryDeviceID))
+		return client
+	}
+
+	type allocationCase struct {
+		poolSize                             int
+		preloaded, inline, configuredDefault bool
+		runtimeID                            string
+	}
+	DescribeTable("assigns shared VFs in delegate order", func(tc allocationCase, wantIDs []string) {
+		pod := testutils.NewFakePod(fakePodName, "secondary", "kube-system/primary")
+		conf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred(), "load the starting delegate configuration")
+		if tc.runtimeID != "" {
+			conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: tc.runtimeID}
+		}
+		if tc.configuredDefault {
+			conf.DefaultNetworks = []string{"automatic"}
+		}
+
+		client := newAllocationClient(true)
+		pool := devicePool([]string{vf1, vf2, vf3}[:tc.poolSize]...)
+		discovery := useResourceClient(client, pool)
+		wantLookups := 1
+		var resources map[string]*types.ResourceInfo
+		if tc.preloaded {
+			resources = pool
+			resources["intel.com/sriov"].Index = 1
+			wantLookups = 0
+		}
+		if !tc.inline {
+			conf.Delegates = nil
+			conf.ClusterNetwork = "cluster"
+			resources, err = GetDefaultNetworks(pod, conf, client, resources)
+			Expect(err).NotTo(HaveOccurred(), "resolve the override and configured defaults")
+			Expect(conf.Delegates).To(HaveLen(len(wantIDs)-1), "load defaults before the pod attachment")
+			Expect(conf.Delegates[0].DeviceID).To(Equal(wantIDs[0]), "the replaced cluster must not consume a VF")
+		}
+
+		count, _, err := TryLoadPodDelegates(pod, conf, client, resources)
+		Expect(err).NotTo(HaveOccurred(), "load the secondary from the shared pool")
+		Expect(count).To(Equal(1), "only the pod attachment counts as a secondary")
+		Expect(conf.Delegates).To(HaveLen(len(wantIDs)), "include each active network exactly once")
+		Expect(conf.Delegates[0].MasterPlugin).To(BeTrue(), "the override must be the master plugin")
+		names := append([]string{"primary"}, conf.DefaultNetworks...)
+		names = append(names, "secondary")
+		for i, id := range wantIDs {
+			d := conf.Delegates[i]
+			Expect(d.Conf.Name).To(Equal(names[i]), "network at delegate index %d", i)
+			Expect(d.DeviceID).To(Equal(id), "device assigned to %s", d.Name)
+			Expect(d.DeviceAllocated).To(Equal(id != ""), "device-plugin allocation for %s", d.Name)
+			rt, _ := types.CreateCNIRuntimeConf(args, &types.K8sArgs{}, names[i], conf.RuntimeConfig, d)
+			if id == "" || (i == 0 && tc.runtimeID == "") {
+				Expect(rt.CapabilityArgs).NotTo(HaveKey("deviceID"), "leave the runtime selector unset for %s", d.Name)
+			} else {
+				Expect(rt.CapabilityArgs).To(HaveKeyWithValue("deviceID", id), "runtime selector for %s must match its VF", d.Name)
+			}
+		}
+		if !tc.inline {
+			Expect(resources).To(HaveKey("intel.com/sriov"), "return the shared device pool")
+			Expect(resources["intel.com/sriov"].Index).To(Equal(tc.poolSize), "advance once per allocated VF")
+		}
+		Expect(discovery.lookups).To(Equal(wantLookups), "all delegates must share a single discovery result")
+	},
+		Entry("with one preloaded VF already in use", allocationCase{poolSize: 3, preloaded: true}, []string{vf2, vf3}),
+		Entry("when the override discovers two VFs", allocationCase{poolSize: 2}, []string{vf1, vf2}),
+		Entry("when the pod overrides an inline delegate", allocationCase{poolSize: 2, inline: true}, []string{vf1, vf2}),
+		Entry("when the inherited runtime ID belongs to the next delegate", allocationCase{poolSize: 2, runtimeID: vf2}, []string{vf1, vf2}),
+		Entry("when the override takes the only VF", allocationCase{poolSize: 1, configuredDefault: true}, []string{vf1, "", ""}),
+		Entry("when the configured default takes the last VF", allocationCase{poolSize: 2, configuredDefault: true}, []string{vf1, vf2, ""}),
+		Entry("when all three delegates receive a VF", allocationCase{poolSize: 3, configuredDefault: true}, []string{vf1, vf2, vf3}),
+	)
+
+	DescribeTable("checks secondary fallback IDs after pool exhaustion", func(runtimeID, explicitID string, acceptsID, conflict bool) {
+		secondary := "secondary"
+		if explicitID != "" {
+			secondary = fmt.Sprintf(`[{"name":"secondary","deviceID":%q}]`, explicitID)
+		}
+		pod := testutils.NewFakePod(fakePodName, secondary, "kube-system/primary")
+		client := newAllocationClient(acceptsID)
+		conf := types.GetDefaultNetConf()
+		conf.ClusterNetwork = "cluster"
+		conf.DefaultNetworks = []string{"automatic"}
+		conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: runtimeID}
+		pool, err := GetDefaultNetworks(pod, conf, client, devicePool(vf1, vf2))
+		Expect(err).NotTo(HaveOccurred(), "assign both VFs before loading the secondary")
+		Expect(conf.Delegates).To(HaveLen(2))
+		Expect(conf.Delegates[0].DeviceID).To(Equal(vf1), "override VF")
+		Expect(conf.Delegates[1].DeviceID).To(Equal(vf2), "configured default VF")
+
+		_, _, err = TryLoadPodDelegates(pod, conf, client, pool)
+		if conflict {
+			Expect(err).To(MatchError(ContainSubstring("already allocated")))
+			return
+		}
 		Expect(err).NotTo(HaveOccurred())
-		Expect(numK8sDelegates).To(Equal(0))
-		Expect(netConf.Delegates[0].Conf.Name).To(Equal("net1"))
-		Expect(netConf.Delegates[0].Conf.Type).To(Equal("mynet1"))
+		Expect(conf.Delegates).To(HaveLen(3))
+		Expect(conf.Delegates[2].DeviceID).To(Equal(explicitID), "preserve the explicit fallback")
+		Expect(conf.Delegates[2].DeviceAllocated).To(BeFalse(), "the fallback did not come from the pool")
+	},
+		Entry("rejects the runtime ID of the override", vf1, "", true, true),
+		Entry("rejects the runtime ID of the configured default", vf2, "", true, true),
+		Entry("rejects an explicit request for the configured default's VF", "", vf2, true, true),
+		Entry("allows an explicit duplicate without the deviceID capability", "", vf2, false, false),
+		Entry("accepts a distinct explicit VF", "", vf3, true, false),
+	)
+
+	DescribeTable("rejects reuse of the configured default's VF after a bridge override", func(annotation, selector, runtimeID, resource string) {
+		pod := testutils.NewFakePod(fakePodName, annotation, "bridge")
+		client := NewFakeClientInfo()
+		_, err := client.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "bridge", `{"type":"bridge"}`))
+		Expect(err).NotTo(HaveOccurred())
+		for _, name := range []string{"cluster", "automatic"} {
+			addResourceNetwork(client, "kube-system", name, `{"type":"host-device"}`)
+		}
+		secondary := testutils.NewFakeNetAttachDef("test", "secondary", `{"type":"host-device",`+selector+`}`)
+		if resource != "" {
+			secondary.Annotations = map[string]string{resourceNameAnnot: resource}
+		}
+		_, err = client.AddNetAttachDef(secondary)
+		Expect(err).NotTo(HaveOccurred())
+
+		conf := types.GetDefaultNetConf()
+		conf.ClusterNetwork, conf.DefaultNetworks = "cluster", []string{"automatic"}
+		conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: runtimeID}
+		pool, err := GetDefaultNetworks(pod, conf, client, devicePool(vf1, vf2))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conf.Delegates[1].DeviceID).To(Equal(vf1), "the replaced cluster no longer consumes the first VF")
+		_, _, err = TryLoadPodDelegates(pod, conf, client, pool)
+		Expect(err).To(MatchError(ContainSubstring("already allocated to kube-system/automatic")))
+	},
+		Entry("via the pod device ID", `[{"name":"secondary","deviceID":"0000:01:00.1"}]`, `"capabilities":{"deviceID":true}`, "", ""),
+		Entry("via an inherited runtime ID", "secondary", `"capabilities":{"deviceID":true}`, vf1, ""),
+		Entry("via a static PCI address", "secondary", `"pciBusID":"0000:01:00.1"`, "", ""),
+		Entry("via a static PCI address in another pool", "secondary", `"pciBusID":"0000:01:00.1"`, "", "other.com/vf"),
+	)
+
+	DescribeTable("allows a secondary to use an allocated VF when the cluster selects a kernel link", func(selector string) {
+		pod := testutils.NewFakePod(fakePodName, "secondary", "")
+		client := NewFakeClientInfo()
+		addResourceNetwork(client, "kube-system", "cluster", `{"type":"host-device","capabilities":{"deviceID":true},`+selector+`}`)
+		addResourceNetwork(client, "test", "secondary", `{"type":"host-device","pciBusID":"0000:01:00.1"}`)
+		conf := types.GetDefaultNetConf()
+		conf.ClusterNetwork = "cluster"
+		conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: vf1}
+		pool, err := GetDefaultNetworks(pod, conf, client, devicePool(vf1))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conf.Delegates).To(HaveLen(1))
+		Expect(conf.Delegates[0].DeviceID).To(Equal(vf1), "the cluster has a VF allocation despite its explicit link selector")
+		_, _, err = TryLoadPodDelegates(pod, conf, client, pool)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(conf.Delegates).To(HaveLen(2))
+	},
+		Entry("by name", `"device":"dev-a"`),
+		Entry("by MAC", `"hwaddr":"02:00:00:00:00:02"`),
+		Entry("by kernel path", `"kernelpath":"/sys/devices/pci0000:00/0000:01:00.2"`),
+	)
+
+	It("rejects missing device selector inputs", func() {
+		Expect(checkDeviceFallbacks(nil)).To(HaveOccurred())
+		Expect(checkDeviceFallbacks(&types.NetConf{Delegates: []*types.DelegateNetConf{nil}})).To(HaveOccurred())
+		Expect(IndependentLinkPlugin(nil)).To(BeEmpty())
+	})
+
+	DescribeTable("compares the owner's effective device selector", func(cfg, requested string, conflict bool) {
+		owner, err := types.LoadDelegateNetConf([]byte(cfg), nil, vf1, "vendor/vf")
+		Expect(err).NotTo(HaveOccurred())
+		owner.DeviceAllocated = true
+		other, err := types.LoadDelegateNetConf([]byte(fmt.Sprintf(`{"type":"host-device","pciBusID":%q}`, requested)), nil, "", "")
+		Expect(err).NotTo(HaveOccurred())
+		conf := types.GetDefaultNetConf()
+		conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: vf1}
+		for _, order := range [][]*types.DelegateNetConf{{owner, other}, {other, owner}} {
+			conf.Delegates = order
+			order[0].MasterPlugin, order[1].MasterPlugin = true, false
+			if conflict {
+				Expect(checkDeviceFallbacks(conf)).To(MatchError(ContainSubstring("already allocated")))
+			} else {
+				Expect(checkDeviceFallbacks(conf)).To(Succeed())
+			}
+		}
+	},
+		Entry("allows the unused allocated PCI address", `{"type":"host-device","runtimeConfig":{"deviceID":"0000:01:00.2"}}`, vf1, false),
+		Entry("rejects reuse of the embedded ID", `{"type":"host-device","runtimeConfig":{"deviceID":"0000:01:00.2"}}`, vf2, true),
+		Entry("honors libcni's replacement of the embedded ID", `{"type":"host-device","runtimeConfig":{"deviceID":"0000:01:00.2"},"capabilities":{"deviceID":true}}`, vf1, true),
+		Entry("preserves the pool ID for other device plugins", `{"type":"sriov"}`, vf1, true),
+	)
+
+	DescribeTable("checks the effective device selector against pool allocations", func(master bool, config, runtimeID string, conflict bool) {
+		fallback, err := types.LoadDelegateNetConf([]byte(config), nil, "", "")
+		Expect(err).NotTo(HaveOccurred())
+		allocated, err := types.LoadDelegateNetConf([]byte(`{"type":"host-device"}`), nil, "vf0", "vendor/vf")
+		Expect(err).NotTo(HaveOccurred())
+		allocated.DeviceAllocated = true
+		conf := types.GetDefaultNetConf()
+		conf.RuntimeConfig = &types.RuntimeConfig{DeviceID: runtimeID}
+		if master {
+			fallback.MasterPlugin, fallback.DeviceID = true, "vf0"
+			conf.Delegates = []*types.DelegateNetConf{fallback, allocated}
+			rt, _ := types.CreateCNIRuntimeConf(args, &types.K8sArgs{}, "eth0", conf.RuntimeConfig, fallback)
+			Expect(rt.CapabilityArgs).To(HaveKeyWithValue("deviceID", runtimeID))
+		} else {
+			allocated.MasterPlugin = true
+			fallback.ResourceName = allocated.ResourceName
+			conf.Delegates = []*types.DelegateNetConf{allocated, fallback}
+		}
+		if conflict {
+			Expect(checkDeviceFallbacks(conf)).To(MatchError(ContainSubstring("already allocated")))
+		} else {
+			Expect(checkDeviceFallbacks(conf)).To(Succeed())
+		}
+	},
+		Entry("rejects an inherited master ID allocated later", true, `{"type":"host-device","capabilities":{"deviceID":true}}`, "vf0", true),
+		Entry("ignores a pod-supplied master ID without an allocation", true, `{"type":"host-device","capabilities":{"deviceID":true}}`, "vf1", false),
+		Entry("allows a named kernel link despite an inherited PCI ID", true,
+			`{"type":"host-device","device":"dev-a","capabilities":{"deviceID":true}}`, "vf0", false),
+		Entry("leaves a single plugin's private fields alone", true, `{"type":"other","plugins":["custom"]}`, "vf0", false),
+		Entry("allows another plugin to accept deviceID in the same pool", false, `{"type":"other","capabilities":{"deviceID":true}}`, "vf0", false),
+		Entry("rejects a static PCI fallback", false, `{"type":"host-device","pciBusID":"vf0"}`, "", true),
+		Entry("checks a runtime ID configured in the NAD", false,
+			`{"type":"host-device","runtimeConfig":{"deviceID":"vf0"}}`, "", true),
+		Entry("discards an embedded runtime ID when libcni injects a different capability", false,
+			`{"type":"host-device","pciBusID":"vf1","runtimeConfig":{"deviceID":"vf0"},"capabilities":{"CNIDeviceInfoFile":true}}`, "vf1", false),
+		Entry("prefers an accepted runtime ID over a static PCI fallback", false,
+			`{"type":"host-device","pciBusID":"vf0","capabilities":{"deviceID":true}}`, "vf1", false),
+		Entry("checks the capability on the plugin with the PCI fallback", false,
+			`{"plugins":[{"type":"host-device","pciBusID":"vf0"},{"type":"other","capabilities":{"deviceID":true}}]}`, "vf1", true),
+	)
+
+	DescribeTable("falls back to a cluster config file when the NAD is missing", func(withPod bool) {
+		fakePod := testutils.NewFakePod(fakePodName, "", "kube-system/primary")
+		if !withPod {
+			fakePod = nil
+		}
+		netConf := types.GetDefaultNetConf()
+		netConf.ClusterNetwork = "cluster"
+		netConf.ConfDir = tmpDir
+		Expect(os.WriteFile(filepath.Join(tmpDir, "10-cluster.conf"),
+			[]byte(`{"name":"cluster","type":"mynet","cniVersion":"0.2.0"}`), 0600)).To(Succeed(), "write the fallback configuration for the missing cluster NAD")
+		clientInfo := NewFakeClientInfo()
+		recorder := record.NewFakeRecorder(1)
+		// IncludeObject makes the recorder dereference the pod, so the nil-pod
+		// case catches an unguarded Eventf call instead of only queuing a string.
+		recorder.IncludeObject = true
+		clientInfo.EventRecorder = recorder
+		if withPod {
+			_, err := clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "primary", `{"type":"mynet"}`))
+			Expect(err).NotTo(HaveOccurred(), "create the pod override before validating the missing cluster NAD")
+		}
+
+		_, err := GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred(), "validate the cluster network through its file fallback")
+		Expect(netConf.Delegates).To(HaveLen(1), "select a single default network")
+		if withPod {
+			Expect(netConf.Delegates[0].Conf.Name).To(Equal("primary"), "keep the pod override")
+			Expect(recorder.Events).To(Receive(ContainSubstring("NoNetworkFound")), "warn the pod about the missing cluster NAD")
+		} else {
+			Expect(netConf.Delegates[0].Conf.Name).To(Equal("cluster"), "use the cluster file without a pod")
+			Expect(recorder.Events).NotTo(Receive(), "skip pod events during STATUS and GC")
+		}
+	},
+		Entry("records a warning for a pod with a default-network override", true),
+		Entry("does not record an event without a pod, as in STATUS and GC", false),
+	)
+
+	DescribeTable("handles a resource entry with an empty device list", func(annotation, wantID string) {
+		fakePod := testutils.NewFakePod(fakePodName, annotation, "")
+		netConf, err := types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred(), "load the inline default network")
+		clientInfo := NewFakeClientInfo()
+		addResourceNetwork(clientInfo, "test", "secondary", `{"name":"secondary","type":"mynet","cniVersion":"0.2.0"}`)
+		resourceMap := devicePool()
+
+		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred(), "resolve the secondary with an empty pool")
+		Expect(count).To(Equal(1), "load one secondary network")
+		Expect(netConf.Delegates[1].DeviceID).To(Equal(wantID), "preserve only a device supplied by the pod")
+		Expect(netConf.Delegates[1].DeviceAllocated).To(BeFalse(), "an empty pool cannot supply device-plugin info")
+		Expect(resourceMap["intel.com/sriov"].Index).To(BeZero(), "leave the empty pool untouched")
+	},
+		Entry("without an explicit ID", "secondary", ""),
+		Entry("with an explicit ID", `[{"name":"secondary","deviceID":"0000:01:00.1"}]`, "0000:01:00.1"),
+	)
+
+	DescribeTable("preserves the next VF across a file fallback", func(network, nadConfig string, wantLookups int) {
+		pod := testutils.NewFakePod(fakePodName, "", "")
+		conf := types.GetDefaultNetConf()
+		conf.ClusterNetwork, conf.ConfDir = "cluster", tmpDir
+		conf.DefaultNetworks = []string{"primary"}
+		client := NewFakeClientInfo()
+		if network == "automatic" {
+			conf.DefaultNetworks = []string{"automatic", "primary"}
+			_, err := client.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "cluster", `{"type":"bridge"}`))
+			Expect(err).NotTo(HaveOccurred())
+		}
+		addResourceNetwork(client, "kube-system", network, nadConfig)
+		addResourceNetwork(client, "kube-system", "primary", `{"name":"primary","type":"mynet"}`)
+		fallback := fmt.Sprintf(`{"name":%q,"type":"bridge","cniVersion":"0.2.0"}`, network)
+		Expect(os.WriteFile(filepath.Join(tmpDir, "10-fallback.conf"), []byte(fallback), 0600)).To(Succeed())
+
+		resources := useResourceClient(client, devicePool("0000:01:00.1"))
+		if wantLookups == 2 {
+			// A failed query can return a partial map. The next NAD must retry.
+			resources.firstErr = fmt.Errorf("temporary kubelet failure")
+		}
+		pool, err := GetDefaultNetworks(pod, conf, client, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(resources.lookups).To(Equal(wantLookups))
+		Expect(conf.Delegates).To(HaveLen(1 + len(conf.DefaultNetworks)))
+		index := len(conf.Delegates) - 2
+		Expect(conf.Delegates[index].Conf.Type).To(Equal("bridge"))
+		Expect(conf.Delegates[index].DeviceID).To(BeEmpty())
+		Expect(conf.Delegates[index+1].DeviceID).To(Equal("0000:01:00.1"))
+		Expect(pool["intel.com/sriov"].Index).To(Equal(1))
+	},
+		Entry("when cluster discovery fails", "cluster", `{"type":"mynet"}`, 2),
+		Entry("when configured default discovery fails", "automatic", `{"type":"mynet"}`, 2),
+		Entry("when the NAD config cannot be read", "automatic", `{`, 1),
+		Entry("when the delegate cannot be loaded", "automatic", `{"name":"automatic","cniVersion":"0.2.0"}`, 1),
+	)
+
+	It("preserves the resource map initialized by a configured default network", func() {
+		fakePod := testutils.NewFakePod(fakePodName, "secondary", "")
+		netConf := types.GetDefaultNetConf()
+		netConf.ClusterNetwork = "cluster"
+		netConf.DefaultNetworks = []string{"automatic1", "automatic2"}
+
+		clientInfo := NewFakeClientInfo()
+		useResourceClient(clientInfo, devicePool("0000:01:00.1", "0000:01:00.2", "0000:01:00.3"))
+		// The cluster network uses no resource, so the first configured default
+		// network must discover the devices and propagate its new map.
+		_, err := clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "cluster",
+			`{"name":"cluster","type":"mynet","cniVersion":"0.2.0"}`))
+		Expect(err).NotTo(HaveOccurred())
+		for _, network := range [][2]string{{"kube-system", "automatic1"}, {"kube-system", "automatic2"}, {"test", "secondary"}} {
+			addResourceNetwork(clientInfo, network[0], network[1],
+				fmt.Sprintf(`{"name":%q,"type":"mynet","cniVersion":"0.2.0"}`, network[1]))
+		}
+
+		resourceMap, err := GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netConf.Delegates).To(HaveLen(3))
+		Expect(netConf.Delegates[0].DeviceID).To(BeEmpty())
+		Expect(netConf.Delegates[1].DeviceID).To(Equal("0000:01:00.1"))
+		Expect(netConf.Delegates[2].DeviceID).To(Equal("0000:01:00.2"))
+		Expect(resourceMap).To(HaveKey("intel.com/sriov"))
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(2))
+
+		count, _, err := TryLoadPodDelegates(fakePod, netConf, clientInfo, resourceMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(count).To(Equal(1))
+		Expect(netConf.Delegates).To(HaveLen(4))
+		Expect(netConf.Delegates[3].Conf.Name).To(Equal("secondary"))
+		Expect(netConf.Delegates[3].DeviceID).To(Equal("0000:01:00.3"))
+		Expect(resourceMap["intel.com/sriov"].Index).To(Equal(3))
 	})
 
 	It("fails with bad confdir", func() {
@@ -706,25 +1093,23 @@ var _ = Describe("k8sclient operations", func() {
 			"kubeconfig":"/etc/kubernetes/node-kubeconfig.yaml"
 		}`
 		netConf, err := types.LoadNetConf([]byte(conf))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).NotTo(HaveOccurred(), "load the cluster network for the missing configuration test")
+		netConf.ConfDir = filepath.Join(tmpDir, "missing")
 
 		clientInfo := NewFakeClientInfo()
-		_, err = clientInfo.AddPod(fakePod)
-		Expect(err).NotTo(HaveOccurred())
 		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "net1", ""))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).NotTo(HaveOccurred(), "create the file-backed net1 override")
 		_, err = clientInfo.AddNetAttachDef(testutils.NewFakeNetAttachDef("kube-system", "net2", ""))
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).NotTo(HaveOccurred(), "create the file-backed net2 cluster network")
 
-		_, err = GetK8sArgs(args)
-		Expect(err).NotTo(HaveOccurred())
+		_, err = GetDefaultNetworks(nil, netConf, clientInfo, nil)
+		Expect(err).To(MatchError(ContainSubstring("net2")), "report the missing cluster network configuration")
 
-		_, err = GetDefaultNetworks(fakePod, netConf, clientInfo, nil)
-		Expect(err).To(HaveOccurred())
-
-		netConf.ConfDir = "badfilepath"
+		netConf, err = types.LoadNetConf([]byte(genericConf))
+		Expect(err).NotTo(HaveOccurred(), "load the inline network for the override lookup")
+		netConf.ConfDir = filepath.Join(tmpDir, "missing")
 		_, _, err = TryLoadPodDelegates(fakePod, netConf, clientInfo, nil)
-		Expect(err).To(HaveOccurred())
+		Expect(err).To(MatchError(ContainSubstring(netConf.ConfDir)), "report the missing override configuration directory")
 	})
 
 	It("overwrite multus config when Pod annotation is set", func() {
@@ -1038,6 +1423,9 @@ users:
 	}`
 
 			clientInfo := NewFakeClientInfo()
+			clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+				return nil, fmt.Errorf("kubelet unavailable")
+			}
 			_, err := clientInfo.AddPod(fakePod)
 			Expect(err).NotTo(HaveOccurred())
 			_, err = clientInfo.AddNetAttachDef(
@@ -1055,9 +1443,10 @@ users:
 			Expect(err).NotTo(HaveOccurred())
 
 			netConf, err := types.LoadNetConf([]byte(genericConf))
+			Expect(err).NotTo(HaveOccurred())
 			netConf.ConfDir = tmpDir
 			_, err = GetNetworkDelegates(clientInfo, fakePod, networks, netConf, nil)
-			Expect(err).To(HaveOccurred())
+			Expect(err).To(MatchError(ContainSubstring("failed to get a ResourceClient instance: kubelet unavailable")))
 		})
 	})
 
@@ -1629,17 +2018,6 @@ users:
 		})
 
 		Context("when pod has a DRA claim and the NAD carries a resourceName annotation", func() {
-			// Override getResourceClientFunc so the kubelet stub returns an empty map,
-			// letting us isolate the DRA branch in getKubernetesDelegate.
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeEmptyResourceClient{}, nil
-				}
-			})
-			AfterEach(func() { getResourceClientFunc = origGetResourceClient })
-
 			It("should populate resourceMap from the DRA ResourceSlice when resourceMap is nil", func() {
 				const fakePodName = "dra-test-pod"
 				const fakeNamespace = "default"
@@ -1660,6 +2038,9 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+					return &fakeEmptyResourceClient{}, nil
+				}
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -1986,20 +2367,6 @@ users:
 		})
 
 		Context("when DRA client fails to get resources", func() {
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				// Stub kubelet so we get past device-plugin checkpoint/socket and exercise draclient.
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeEmptyResourceClient{}, nil
-				}
-			})
-
-			AfterEach(func() {
-				getResourceClientFunc = origGetResourceClient
-			})
-
 			It("should return an error from getKubernetesDelegate", func() {
 				const fakePodName string = "dra-fail-pod"
 				const fakeNamespace string = "default"
@@ -2026,6 +2393,9 @@ users:
 
 				// Setup client
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = func() (types.ResourceClient, error) {
+					return &fakeEmptyResourceClient{}, nil
+				}
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -2044,8 +2414,9 @@ users:
 					Namespace: fakeNamespace,
 				}
 
-				_, _, err = getKubernetesDelegate(clientInfo, net, tmpDir, fakePod, nil)
-				Expect(err).To(HaveOccurred())
+				_, resourceMap, err := getKubernetesDelegate(clientInfo, net, tmpDir, fakePod, nil)
+				Expect(err).To(MatchError(ErrDeviceLookup))
+				Expect(resourceMap).To(BeNil(), "a file fallback must let the next delegate retry DRA discovery")
 				Expect(err.Error()).To(ContainSubstring("failed to get resourceMap from DRA client"))
 				Expect(err.Error()).To(ContainSubstring("not found"))
 			})
@@ -2152,26 +2523,15 @@ users:
 		})
 
 		Context("when pod has both device-plugin resources and a DRA ResourceClaim", func() {
-			// Both tests override getResourceClientFunc so the kubelet stub returns a pre-seeded
-			// SR-IOV device-plugin allocation, letting us exercise the combined kubelet+DRA path.
 			const sriovResourceName = "openshift/sriov"
 			const sriovDeviceIDKubelet = "0000:01:00.4"
-			var origGetResourceClient func(string) (types.ResourceClient, error)
-
-			BeforeEach(func() {
-				origGetResourceClient = getResourceClientFunc
-				getResourceClientFunc = func(string) (types.ResourceClient, error) {
-					return &fakeResourceClient{
-						resourceMap: map[string]*types.ResourceInfo{
-							sriovResourceName: {DeviceIDs: []string{sriovDeviceIDKubelet}},
-						},
-					}, nil
-				}
-			})
-
-			AfterEach(func() {
-				getResourceClientFunc = origGetResourceClient
-			})
+			getResourceClient := func() (types.ResourceClient, error) {
+				return &fakeResourceClient{
+					resourceMap: map[string]*types.ResourceInfo{
+						sriovResourceName: {DeviceIDs: []string{sriovDeviceIDKubelet}},
+					},
+				}, nil
+			}
 
 			It("should merge kubelet device-plugin entry with DRA SR-IOV claim that has full CNI attributes", func() {
 				const fakePodName = "hybrid-sriov-pod"
@@ -2192,6 +2552,7 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = getResourceClient
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -2259,6 +2620,7 @@ users:
 				}
 
 				clientInfo := NewFakeClientInfo()
+				clientInfo.GetResourceClient = getResourceClient
 				_, err = clientInfo.AddPod(fakePod)
 				Expect(err).NotTo(HaveOccurred())
 

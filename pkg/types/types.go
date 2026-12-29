@@ -67,6 +67,10 @@ type NetConf struct {
 
 	// Retry delegate DEL message to next when some error
 	RetryDeleteOnError bool `json:"retryDeleteOnError"`
+
+	// The override skipped the cluster network's device lookup and no later
+	// delegate has obtained the allocation yet.
+	DeviceLookupDeferred bool `json:"-"`
 }
 
 // RuntimeConfig specifies CNI RuntimeConfig
@@ -118,8 +122,15 @@ type DelegateNetConf struct {
 	ConfListPlugin bool `json:"-"`
 	// DeviceID is only used internal housekeeping
 	DeviceID string `json:"deviceID,omitempty"`
-	// ResourceName is only used internal housekeeping
+	// ResourceName identifies the NAD's request even if the pool is empty.
 	ResourceName string `json:"resourceName,omitempty"`
+	// Older scratch files omit this flag. DEL must keep the inherited
+	// runtime ID that those versions used for the master.
+	DeviceAllocated bool `json:"deviceAllocated,omitempty"`
+
+	// DEL without an ADD record may need the original NAD and CNI args
+	// before Multus overwrites deviceID and pciBusID with a pool allocation.
+	BytesBeforeDeviceInjection []byte `json:"-"`
 
 	// Raw JSON
 	Bytes []byte

@@ -140,6 +140,8 @@ func PrepareDelegateForCache(delegate *DelegateNetConf) error {
 		return logging.Errorf("PrepareDelegateForCache: error rebuilding conflist bytes: %v", err)
 	}
 	delegate.Bytes = pluginsBytes
+	// libcni saves list.Bytes in the ADD record that DEL uses if scratch is lost.
+	delegate.CNINetworkConfigList.Bytes = pluginsBytes
 	return nil
 }
 
@@ -258,36 +260,30 @@ func LoadDelegateNetConf(bytes []byte, netElement *NetworkSelectionElement, devi
 		if err := LoadDelegateNetConfList(bytes, delegateConf); err != nil {
 			return nil, logging.Errorf("LoadDelegateNetConf: failed with: %v", err)
 		}
-		if deviceID != "" {
-			bytes, err = addDeviceIDInConfList(bytes, deviceID)
-			if err != nil {
-				return nil, logging.Errorf("LoadDelegateNetConf: failed to add deviceID in NetConfList bytes: %v", err)
-			}
-			delegateConf.ResourceName = resourceName
-			delegateConf.DeviceID = deviceID
-		}
-		if netElement != nil && netElement.CNIArgs != nil {
+	}
+	if netElement != nil && netElement.CNIArgs != nil {
+		if delegateConf.ConfListPlugin {
 			bytes, err = addCNIArgsInConfList(bytes, netElement.CNIArgs)
-			if err != nil {
-				return nil, logging.Errorf("LoadDelegateNetConf(): failed to add cni-args in NetConfList bytes: %v", err)
-			}
-		}
-	} else {
-		if deviceID != "" {
-			bytes, err = delegateAddDeviceID(bytes, deviceID)
-			if err != nil {
-				return nil, logging.Errorf("LoadDelegateNetConf: failed to add deviceID in NetConf bytes: %v", err)
-			}
-			// Save them for housekeeping
-			delegateConf.ResourceName = resourceName
-			delegateConf.DeviceID = deviceID
-		}
-		if netElement != nil && netElement.CNIArgs != nil {
+		} else {
 			bytes, err = addCNIArgsInConfig(bytes, netElement.CNIArgs)
-			if err != nil {
-				return nil, logging.Errorf("LoadDelegateNetConf(): failed to add cni-args in NetConfList bytes: %v", err)
-			}
 		}
+		if err != nil {
+			return nil, logging.Errorf("LoadDelegateNetConf: failed to add cni-args: %v", err)
+		}
+	}
+
+	if deviceID != "" {
+		delegateConf.BytesBeforeDeviceInjection = bytes
+		if delegateConf.ConfListPlugin {
+			bytes, err = addDeviceIDInConfList(bytes, deviceID)
+		} else {
+			bytes, err = delegateAddDeviceID(bytes, deviceID)
+		}
+		if err != nil {
+			return nil, logging.Errorf("LoadDelegateNetConf: failed to add deviceID: %v", err)
+		}
+		delegateConf.ResourceName = resourceName
+		delegateConf.DeviceID = deviceID
 	}
 
 	if netElement != nil {
@@ -347,8 +343,13 @@ func mergeCNIRuntimeConfig(runtimeConfig *RuntimeConfig, delegate *DelegateNetCo
 		mergedRuntimeConfig = *runtimeConfig
 	}
 
-	// multus inject RuntimeConfig only in case of non MasterPlugin.
-	if delegate.MasterPlugin != true {
+	// host-device prefers a runtime ID over pciBusID. Only a pool allocation
+	// can override the master's inherited ID, never a pod-supplied fallback.
+	if delegate.MasterPlugin && delegate.DeviceAllocated && mergedRuntimeConfig.DeviceID != "" {
+		mergedRuntimeConfig.DeviceID = delegate.DeviceID
+	}
+
+	if !delegate.MasterPlugin {
 		logging.Debugf("mergeCNIRuntimeConfig: add runtimeConfig for net-attach-def: %v", mergedRuntimeConfig)
 		if delegate.PortMappingsRequest != nil {
 			mergedRuntimeConfig.PortMaps = delegate.PortMappingsRequest
@@ -608,6 +609,29 @@ func (n *NetConf) AddDelegates(newDelegates []*DelegateNetConf) error {
 	return nil
 }
 
+// ClearHostDevicePCI removes PCI selectors and prevents libcni from injecting
+// a runtime device ID when host-device should use a named kernel link.
+func ClearHostDevicePCI(plugin map[string]any) {
+	delete(plugin, "pciBusID")
+	runtimeConfig, _ := plugin["runtimeConfig"].(map[string]any)
+	delete(runtimeConfig, "deviceID")
+	capabilities, _ := plugin["capabilities"].(map[string]any)
+	delete(capabilities, "deviceID")
+}
+
+func setPluginDeviceID(plugin map[string]any, deviceID string) {
+	device, _ := plugin["device"].(string)
+	hwaddr, _ := plugin["hwaddr"].(string)
+	kernelpath, _ := plugin["kernelpath"].(string)
+	if plugin["type"] == "host-device" && (device != "" || hwaddr != "" || kernelpath != "") {
+		// host-device checks for a DPDK driver before looking up the link.
+		ClearHostDevicePCI(plugin)
+		return
+	}
+	plugin["deviceID"] = deviceID
+	plugin["pciBusID"] = deviceID
+}
+
 // delegateAddDeviceID injects deviceID information in delegate bytes
 func delegateAddDeviceID(inBytes []byte, deviceID string) ([]byte, error) {
 	var rawConfig map[string]interface{}
@@ -617,9 +641,7 @@ func delegateAddDeviceID(inBytes []byte, deviceID string) ([]byte, error) {
 	if err != nil {
 		return nil, logging.Errorf("delegateAddDeviceID: failed to unmarshal inBytes: %v", err)
 	}
-	// Inject deviceID
-	rawConfig["deviceID"] = deviceID
-	rawConfig["pciBusID"] = deviceID
+	setPluginDeviceID(rawConfig, deviceID)
 	configBytes, err := json.Marshal(rawConfig)
 	if err != nil {
 		return nil, logging.Errorf("delegateAddDeviceID: failed to re-marshal Spec.Config: %v", err)
@@ -653,9 +675,7 @@ func addDeviceIDInConfList(inBytes []byte, deviceID string) ([]byte, error) {
 		if !ok {
 			return nil, logging.Errorf("addDeviceIDInConfList: unable to typecast plugin #%d", idx)
 		}
-		// Inject deviceID
-		currentPlugin["deviceID"] = deviceID
-		currentPlugin["pciBusID"] = deviceID
+		setPluginDeviceID(currentPlugin, deviceID)
 	}
 
 	configBytes, err := json.Marshal(rawConfig)
@@ -669,9 +689,15 @@ func addDeviceIDInConfList(inBytes []byte, deviceID string) ([]byte, error) {
 // injectCNIArgs injects given args to cniConfig
 func injectCNIArgs(cniConfig *map[string]interface{}, args *map[string]interface{}) error {
 	if argsval, ok := (*cniConfig)["args"]; ok {
-		argsvalmap := argsval.(map[string]interface{})
+		argsvalmap, ok := argsval.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("args must be an object")
+		}
 		if cnival, ok := argsvalmap["cni"]; ok {
-			cnivalmap := cnival.(map[string]interface{})
+			cnivalmap, ok := cnival.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("args.cni must be an object")
+			}
 			// merge it if conf has args
 			for key, val := range *args {
 				cnivalmap[key] = val
@@ -697,7 +723,9 @@ func addCNIArgsInConfig(inBytes []byte, cniArgs *map[string]interface{}) ([]byte
 		return nil, logging.Errorf("addCNIArgsInConfig(): failed to unmarshal inBytes: %v", err)
 	}
 
-	injectCNIArgs(&rawConfig, cniArgs)
+	if err := injectCNIArgs(&rawConfig, cniArgs); err != nil {
+		return nil, err
+	}
 
 	configBytes, err := json.Marshal(rawConfig)
 	if err != nil {
@@ -726,9 +754,14 @@ func addCNIArgsInConfList(inBytes []byte, cniArgs *map[string]interface{}) ([]by
 		return nil, logging.Errorf("addCNIArgsInConfList(): unable to typecast plugin list")
 	}
 
-	for idx := range pMap {
-		valMap := pMap[idx].(map[string]interface{})
-		injectCNIArgs(&valMap, cniArgs)
+	for idx, plugin := range pMap {
+		valMap, ok := plugin.(map[string]interface{})
+		if !ok {
+			return nil, logging.Errorf("addCNIArgsInConfList(): unable to typecast plugin #%d", idx)
+		}
+		if err := injectCNIArgs(&valMap, cniArgs); err != nil {
+			return nil, fmt.Errorf("plugin #%d: %w", idx, err)
+		}
 	}
 
 	configBytes, err := json.Marshal(rawConfig)
