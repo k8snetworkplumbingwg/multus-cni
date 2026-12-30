@@ -58,6 +58,7 @@ type Options struct {
 	ForceConfigWatch         bool
 	RenameConfFile           bool
 	ReadinessIndicatorFile   string
+	PodRequestTimeoutMs      int
 	AdditionalBinDir         string
 	ForceCNIVersion          bool
 	SkipTLSVerify            bool
@@ -94,6 +95,7 @@ func (o *Options) addFlags() {
 	fs.BoolVar(&o.SkipMultusConfWatch, "skip-config-watch", false, "dont watch for config (master cni and kubeconfig) changes (used only with --multus-conf-file=auto)")
 	fs.BoolVar(&o.RenameConfFile, "rename-conf-file", false, "rename master config file to invalidate (used only with --multus-conf-file=auto)")
 	fs.StringVar(&o.ReadinessIndicatorFile, "readiness-indicator-file", "", "readiness indicator file (used only with --multus-conf-file=auto)")
+	fs.IntVar(&o.PodRequestTimeoutMs, "pod-request-timeout-ms", 0, "timeout in milliseconds for each request for the pod to the API server, 0 for the default of 250 ms (used only with --multus-conf-file=auto)")
 	fs.StringVar(&o.AdditionalBinDir, "additional-bin-dir", "", "adds binDir option to configuration (used only with --multus-conf-file=auto)")
 	fs.BoolVar(&o.SkipTLSVerify, "skip-tls-verify", false, "skip TLS verify")
 	fs.BoolVar(&o.ForceCNIVersion, "force-cni-version", false, "force cni version to '--cni-version' (only for e2e-kind testing)")
@@ -279,6 +281,8 @@ const multusConflistTemplate = `{
             .MultusCNIConfDirConfig
         }}{{
             .ReadinessIndicatorFileConfig
+        }}{{
+            .PodRequestTimeoutConfig
         }}
         "kubeconfig": "{{ .MultusKubeConfigFileHost }}",
         "delegates": [
@@ -309,6 +313,8 @@ const multusConfTemplate = `{
             .MultusCNIConfDirConfig
         }}{{
             .ReadinessIndicatorFileConfig
+        }}{{
+            .PodRequestTimeoutConfig
         }}
         "kubeconfig": "{{ .MultusKubeConfigFileHost }}",
         "delegates": [
@@ -487,6 +493,12 @@ func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, [
 		readinessIndicatorFileConfig = fmt.Sprintf("\n        \"readinessindicatorfile\": %q,", o.ReadinessIndicatorFile)
 	}
 
+	// check PodRequestTimeoutMs
+	podRequestTimeoutConfig := ""
+	if o.PodRequestTimeoutMs > 0 {
+		podRequestTimeoutConfig = fmt.Sprintf("\n        \"podRequestTimeoutMs\": %d,", o.PodRequestTimeoutMs)
+	}
+
 	// fill .MasterPluginJSON
 	masterPluginByte, err := json.Marshal(masterConfig)
 	if err != nil {
@@ -527,6 +539,7 @@ func (o *Options) createMultusConfig(prevMasterConfigFileHash []byte) (string, [
 		"AdditionalBinDirConfig":       additionalBinDirConfig,
 		"MultusCNIConfDirConfig":       multusCNIConfDirConfig,
 		"ReadinessIndicatorFileConfig": readinessIndicatorFileConfig,
+		"PodRequestTimeoutConfig":      podRequestTimeoutConfig,
 		"MultusKubeConfigFileHost":     o.MultusKubeConfigFileHost, // be fixed?
 		"MasterPluginJSON":             string(masterPluginByte),
 	}

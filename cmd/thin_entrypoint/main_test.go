@@ -239,6 +239,7 @@ var _ = Describe("thin entrypoint testing", func() {
 			AdditionalBinDir:         "/tmp/add_bin_dir",
 			MultusCNIConfDir:         "/tmp/multus/net.d",
 			ReadinessIndicatorFile:   "/var/lib/foobar_indicator",
+			PodRequestTimeoutMs:      2000,
 		}).createMultusConfig(nil)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -256,6 +257,7 @@ var _ = Describe("thin entrypoint testing", func() {
         "binDir": "/tmp/add_bin_dir",
         "cniConf": "/tmp/multus/net.d",
         "readinessindicatorfile": "/var/lib/foobar_indicator",
+        "podRequestTimeoutMs": 2000,
         "kubeconfig": "/etc/foobar_kubeconfig",
         "delegates": [
                 {"cniVersion":"0.3.1","name":"test1","type":"cnitesttype"}
@@ -452,6 +454,7 @@ var _ = Describe("thin entrypoint testing", func() {
 			AdditionalBinDir:         "/tmp/add_bin_dir",
 			MultusCNIConfDir:         "/tmp/multus/net.d",
 			ReadinessIndicatorFile:   "/var/lib/foobar_indicator",
+			PodRequestTimeoutMs:      2000,
 		}).createMultusConfig(nil)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -471,6 +474,7 @@ var _ = Describe("thin entrypoint testing", func() {
         "binDir": "/tmp/add_bin_dir",
         "cniConf": "/tmp/multus/net.d",
         "readinessindicatorfile": "/var/lib/foobar_indicator",
+        "podRequestTimeoutMs": 2000,
         "kubeconfig": "/etc/foobar_kubeconfig",
         "delegates": [
             {"cniVersion":"1.0.0","name":"test1","type":"cnitesttype"}

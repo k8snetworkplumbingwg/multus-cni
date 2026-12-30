@@ -651,6 +651,10 @@ If you wish to have auto configuration use the `readinessindicatorfile` in the c
 
     --readiness-indicator-file=/path/to/file
 
+Each request for the pod to the API server times out after 250 ms by default. If the API server is far from the nodes, for example in another region, you can raise the timeout with the `--pod-request-timeout-ms` option, which sets `podRequestTimeoutMs` in the configuration.
+
+    --pod-request-timeout-ms=2000
+
 ### Run pod with network annotation and Dynamic Resource Allocation driver
 
 
