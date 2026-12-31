@@ -601,6 +601,15 @@ func LoadNetConf(bytes []byte) (*NetConf, error) {
 	return netconf, nil
 }
 
+// PodRequestTimeout returns the timeout for each request for the pod to the API server,
+// or 0 if podRequestTimeoutMs is not set.
+func (n *NetConf) PodRequestTimeout() time.Duration {
+	if n.PodRequestTimeoutMs <= 0 {
+		return 0
+	}
+	return time.Duration(n.PodRequestTimeoutMs) * time.Millisecond
+}
+
 // AddDelegates appends the new delegates to the delegates list
 func (n *NetConf) AddDelegates(newDelegates []*DelegateNetConf) error {
 	logging.Debugf("AddDelegates: %v", newDelegates)

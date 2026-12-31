@@ -702,6 +702,12 @@ func getLivePod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, podNamespace
 // GetPod retrieves Kubernetes Pod object from given namespace/name in k8sArgs (i.e. cni args)
 // GetPod also get pod UID, but it is not used to retrieve, but it is used for double check
 func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1.Pod, error) {
+	return getPod(kubeClient, k8sArgs, isDel, 0)
+}
+
+// getPod is GetPod with a timeout for each request to the API server.
+// With 0, each request times out after the poll interval.
+func getPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool, requestTimeout time.Duration) (*v1.Pod, error) {
 	if kubeClient == nil {
 		return nil, nil
 	}
@@ -733,11 +739,15 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 		}
 	}
 
+	if requestTimeout <= 0 {
+		requestTimeout = pollDuration
+	}
+
 	var pod *v1.Pod
 	if err := wait.PollImmediate(pollDuration, shortPollTimeout, func() (bool, error) {
 		var getErr error
 		// Use context with a short timeout so the call to API server doesn't take too long.
-		ctx, cancel := context.WithTimeout(context.TODO(), pollDuration)
+		ctx, cancel := context.WithTimeout(context.TODO(), requestTimeout)
 		defer cancel()
 		pod, getErr = kubeClient.GetPodContext(ctx, podNamespace, podName)
 		if isCriticalRequestRetriable(getErr) || retryOnNotFound(getErr) {
@@ -755,7 +765,7 @@ func GetPod(kubeClient *k8s.ClientInfo, k8sArgs *types.K8sArgs, isDel bool) (*v1
 		// Try one more time to get the pod directly from the apiserver;
 		// TODO: figure out why static pods don't show up via the informer
 		// and always hit this case.
-		pod, err = getLivePod(kubeClient, k8sArgs, podNamespace, podName, "live query retry", pollDuration)
+		pod, err = getLivePod(kubeClient, k8sArgs, podNamespace, podName, "live query retry", requestTimeout)
 		if err != nil {
 			return nil, err
 		}
@@ -816,7 +826,7 @@ func CmdAdd(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) (c
 		}
 	}
 
-	pod, err := GetPod(kubeClient, k8sArgs, false)
+	pod, err := getPod(kubeClient, k8sArgs, false, n.PodRequestTimeout())
 	if err != nil {
 		if stderrors.Is(err, errPodNotFound) {
 			emptyResult := emptyCNIResult(args, n.CNIVersion)
@@ -1086,7 +1096,7 @@ func CmdDel(args *skel.CmdArgs, exec invoke.Exec, kubeClient *k8s.ClientInfo) er
 		return cmdErr(nil, "error getting k8s client: %v", err)
 	}
 
-	pod, err := GetPod(kubeClient, k8sArgs, true)
+	pod, err := getPod(kubeClient, k8sArgs, true, in.PodRequestTimeout())
 	if err != nil {
 		// GetPod may be failed but just do print error in its log and continue to delete
 		logging.Errorf("Multus: GetPod failed: %v, but continue to delete", err)

@@ -67,6 +67,10 @@ type NetConf struct {
 
 	// Retry delegate DEL message to next when some error
 	RetryDeleteOnError bool `json:"retryDeleteOnError"`
+
+	// Timeout in milliseconds for each request for the pod to the API server.
+	// 0 means the default of 250 ms.
+	PodRequestTimeoutMs int `json:"podRequestTimeoutMs,omitempty"`
 }
 
 // RuntimeConfig specifies CNI RuntimeConfig
