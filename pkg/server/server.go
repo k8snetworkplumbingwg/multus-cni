@@ -624,7 +624,7 @@ func gatherCNIArgs(env map[string]string) (map[string]string, error) {
 
 	mapArgs := make(map[string]string)
 	for _, arg := range strings.Split(cniArgs, ";") {
-		parts := strings.Split(arg, "=")
+		parts := strings.SplitN(arg, "=", 2)
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("invalid CNI_ARG '%s'", arg)
 		}
