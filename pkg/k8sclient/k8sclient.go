@@ -355,12 +355,36 @@ func getKubernetesDelegate(client *ClientInfo, net *types.NetworkSelectionElemen
 	return delegate, resourceMap, nil
 }
 
+// loadK8sArgs parses CNI args into k8sArgs, allowing '=' in values.
+// Unknown keys are ignored, matching CommonArgs.IgnoreUnknown.
+func loadK8sArgs(args string, k8sArgs *types.K8sArgs) error {
+	for _, pair := range strings.Split(args, ";") {
+		kv := strings.SplitN(pair, "=", 2)
+		if len(kv) != 2 {
+			return fmt.Errorf("ARGS: invalid pair %q", pair)
+		}
+		switch kv[0] {
+		case "K8S_POD_NAME":
+			k8sArgs.K8S_POD_NAME = types.UnmarshallableString(kv[1])
+		case "K8S_POD_NAMESPACE":
+			k8sArgs.K8S_POD_NAMESPACE = types.UnmarshallableString(kv[1])
+		case "K8S_POD_INFRA_CONTAINER_ID":
+			k8sArgs.K8S_POD_INFRA_CONTAINER_ID = types.UnmarshallableString(kv[1])
+		case "K8S_POD_UID":
+			k8sArgs.K8S_POD_UID = types.UnmarshallableString(kv[1])
+		case "IP":
+			k8sArgs.IP = types.UnmarshallableString(kv[1])
+		}
+	}
+	return nil
+}
+
 // GetK8sArgs gets k8s related args from CNI args
 func GetK8sArgs(args *skel.CmdArgs) (*types.K8sArgs, error) {
 	k8sArgs := &types.K8sArgs{}
 
 	logging.Debugf("GetK8sArgs: %v", args)
-	err := cnitypes.LoadArgs(args.Args, k8sArgs)
+	err := loadK8sArgs(args.Args, k8sArgs)
 	if err != nil {
 		return nil, err
 	}

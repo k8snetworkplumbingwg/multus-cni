@@ -2307,3 +2307,13 @@ users:
 		})
 	})
 })
+
+func TestLoadK8sArgsEqualsInValue(t *testing.T) {
+	k8sArgs := &types.K8sArgs{}
+	if err := loadK8sArgs("K8S_POD_NAME=pod=1;K8S_POD_NAMESPACE=default;UNKNOWN=a=b", k8sArgs); err != nil {
+		t.Fatalf("loadK8sArgs returned error: %v", err)
+	}
+	if string(k8sArgs.K8S_POD_NAME) != "pod=1" {
+		t.Fatalf("K8S_POD_NAME = %q, want %q", k8sArgs.K8S_POD_NAME, "pod=1")
+	}
+}
