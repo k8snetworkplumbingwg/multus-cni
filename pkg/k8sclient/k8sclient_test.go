@@ -2307,3 +2307,32 @@ users:
 		})
 	})
 })
+
+func TestLoadK8sArgsEmptyAndIP(t *testing.T) {
+	k8sArgs := &types.K8sArgs{}
+	if err := loadK8sArgs("", k8sArgs); err != nil {
+		t.Fatalf("empty args: unexpected error: %v", err)
+	}
+	if err := loadK8sArgs("IP=10.0.0.1", k8sArgs); err != nil {
+		t.Fatalf("IP arg: unexpected error: %v", err)
+	}
+	if k8sArgs.IP.String() != "10.0.0.1" {
+		t.Errorf("expected IP 10.0.0.1, got %v", k8sArgs.IP)
+	}
+	if err := loadK8sArgs("IP=not-an-ip", k8sArgs); err == nil {
+		t.Error("expected error for invalid IP")
+	}
+	if err := loadK8sArgs("K8S_POD_NAME", k8sArgs); err == nil {
+		t.Error("expected error for pair without '='")
+	}
+}
+
+func TestLoadK8sArgsEqualsInValue(t *testing.T) {
+	k8sArgs := &types.K8sArgs{}
+	if err := loadK8sArgs("K8S_POD_NAME=pod=1;K8S_POD_NAMESPACE=default;UNKNOWN=a=b", k8sArgs); err != nil {
+		t.Fatalf("loadK8sArgs returned error: %v", err)
+	}
+	if string(k8sArgs.K8S_POD_NAME) != "pod=1" {
+		t.Fatalf("K8S_POD_NAME = %q, want %q", k8sArgs.K8S_POD_NAME, "pod=1")
+	}
+}
